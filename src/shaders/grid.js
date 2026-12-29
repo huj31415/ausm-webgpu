@@ -18,7 +18,10 @@ fn main(
   // get boundaries at this x point, interpolate between them based on y coordinate
   let objectBoundary = textureLoad(gridPoints0, vec2u(gid.x, 0), 0).xy;
   let outerBoundary = textureLoad(gridPoints0, vec2u(gid.x, u32(uni.simDomain.y)), 0).xy;
-  let t = f32(gid.y) / (uni.simDomain.y);
+  var t = f32(gid.y) / (uni.simDomain.y);
+  if (uni.growthRatio > 1.0001) {
+    t = (pow(uni.growthRatio, f32(gid.y)) - 1.0) / (pow(uni.growthRatio, uni.simDomain.y) - 1.0);
+  }
   let interpolatedPoint = mix(objectBoundary, outerBoundary, t);
   textureStore(gridPoints1, gid.xy, vec4f(interpolatedPoint, 0.0, 0.0));
 }
@@ -98,7 +101,9 @@ fn main(
   // adjust Q based on length difference and position in domain
   let lengthDiff = (ds_xi - ds_eta) / (max(ds_xi, ds_eta) + 1e-6);
   // let Q = lengthDiff * smoothstep(1, -2, f32(gid.y) / uni.simDomain.y);// * exp(-f32(gid.y));
-  let Q = 0.0; //-0.01;
+  // let Q = 0.0; //-0.01;
+  // keep clustering towards the object, same as spacingControl but with a constant growth ratio
+  let Q = 2.0 * (1.0 - uni.growthRatio) / (1.0 + uni.growthRatio);
   // adjust P based on skewness
   // let P = -.03 * beta / sqrt(alpha * gamma);
   var P = 0.0;

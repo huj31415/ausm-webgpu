@@ -16,32 +16,40 @@ let maxPoissonIterations = 1e4;
 //   bottom: | wake cut | object (upper surface -> leading edge -> lower surface) | wake cut |
 //           the two wake cuts are the upper and lower side of the seam between the trailing edge and the downstream boundary
 //   left and right: downstream boundary
-const gridResolution = [512, 384]; // including ghost cells, use multiples of the workgroup size
 const ghostCells = 2; // on every side, needed for 2nd order muscl
-const simulationDomain = gridResolution.map((n) => n - 2 * ghostCells); // interior cells
-const totalCellCount = gridResolution;
-const gridVertexCount = simulationDomain.map((n) => n + 1); // seams have a vertex on both sides
-const wakeCells = 2 * Math.round(simulationDomain[0] * 0.095); // C-grid cells along each side of the wake cut
+let gridResolution = [512, 384]; // including ghost cells, use multiples of the workgroup size
+let simulationDomain, totalCellCount, gridVertexCount, wakeCells, gridVtxData, gridDisplayProperties, numVertices;
+let gridDisplayMode = "full";
 
-const gridDisplayProperties = Object.freeze({
-  full: [0, gridVertexCount[0] * 2 * simulationDomain[1]],
-  mesh: [1, (simulationDomain[0] * 2 + 1) * simulationDomain[1]],
-  vertices: [2, gridVertexCount[0] * gridVertexCount[1]],
-});
-let [gridDisplayMode, numVertices] = gridDisplayProperties.full;
-uni.values.gridDisplayMode.set([gridDisplayMode]);
+// everything on the GPU has to be recreated afterwards, see updateGrid
+function setGridResolution(resolution) {
+  gridResolution = resolution;
+  simulationDomain = gridResolution.map((n) => n - 2 * ghostCells); // interior cells
+  totalCellCount = gridResolution;
+  gridVertexCount = simulationDomain.map((n) => n + 1); // seams have a vertex on both sides
+  wakeCells = 2 * Math.round(simulationDomain[0] * 0.095); // C-grid cells along each side of the wake cut
+  gridVtxData = new Float32Array(gridVertexCount[0] * gridVertexCount[1] * 2);
+  gridDisplayProperties = {
+    full: [0, gridVertexCount[0] * 2 * simulationDomain[1]],
+    mesh: [1, (simulationDomain[0] * 2 + 1) * simulationDomain[1]],
+    vertices: [2, gridVertexCount[0] * gridVertexCount[1]],
+  };
+  setGridDisplayMode(gridDisplayMode);
+  uni.values.simDomain.set(simulationDomain);
+  gui.io.gridResX(simulationDomain[0]);
+  gui.io.gridResY(simulationDomain[1]);
+}
+function setGridDisplayMode(mode) {
+  gridDisplayMode = mode;
+  const [modeIndex, vertexCount] = gridDisplayProperties[mode];
+  numVertices = vertexCount;
+  uni.values.gridDisplayMode.set([modeIndex]);
+}
+setGridResolution(gridResolution);
+gui.addDropdown("gridDisplayMode", "Grid display mode", ["full", "mesh", "vertices"], "grid", null, setGridDisplayMode);
 
-gui.io.gridResX(simulationDomain[0]);
-gui.io.gridResY(simulationDomain[1]);
-gui.addDropdown("gridDisplayMode", "Grid display mode", ["full", "mesh", "vertices"], "grid", null, (value) => {
-  [gridDisplayMode, numVertices] = gridDisplayProperties[value];
-  uni.values.gridDisplayMode.set([gridDisplayMode]);
-});
-
-const gridVtxData = new Float32Array(gridVertexCount[0] * gridVertexCount[1] * 2);
 const vtxIdx = (x, y) => (y * gridVertexCount[0] + x) * 2;
 
-// object outlines: t in [0, 1) goes counterclockwise around the object starting from the trailing edge
 function generateNACA4Boundary(t, naca4, size=1.0, xOffset=0, pointDistExponent = 7/5) {
   t *= 2;
   size *= 2;
@@ -171,6 +179,15 @@ function geometricSpacing(firstStep, length, n) {
   return distances.map((d) => d * length / distances[n]);
 }
 
+// Ratio between the heights of neighboring cells going outwards
+// Keeps cells next to the object about as small as in the default domain when it gets larger, 1 (no clustering) for the default size
+function outwardGrowthRatio([halfWidth, halfHeight]) {
+  const relativeSize = Math.sqrt(halfWidth / 1.5 * halfHeight);
+  if (relativeSize <= 1) return 1;
+  const heights = geometricSpacing(1 / simulationDomain[1], relativeSize, simulationDomain[1]);
+  return (heights[2] - heights[1]) / heights[1];
+}
+
 /**
  * Inner and outer boundary of a C-grid. The seam leaves the trailing edge along the bisector of the upper and lower surfaces,
  * then levels out towards the downstream boundary.
@@ -282,11 +299,14 @@ function updateGridBoundaries(objectType = "polygon", gridType = "O-grid") {
   }
   ghostCellData = buildGhostCells(cut);
   uni.values.isCGrid.set([cut ? 1 : 0]);
+  uni.values.growthRatio.set([outwardGrowthRatio(outerBoundarySize)]);
   uni.values.wallRange.set([cut, simulationDomain[0] - cut]);
 
   const size = (axis) => Math.max(...object.map((p) => p[axis])) - Math.min(...object.map((p) => p[axis]));
   currentObject = { type: objectType, length: size(0), height: size(1) };
   graphUni.values.refLength.set([currentObject.length]);
+  gui.io.domainX(outerBoundarySize[0] * 2 / currentObject.length);
+  gui.io.domainY(outerBoundarySize[1] * 2 / currentObject.length);
 }
 updateGridBoundaries();
 
@@ -308,7 +328,43 @@ gui.addFileInput("airfoilDatFile", "Airfoil .dat file", "grid", (file) => {
   reader.readAsText(file);
 });
 gui.addNumericInput("naca4", false, "NACA 4-digit", { min: 1, max: 9999, step: 1, val: naca4Digits, float: 0 }, "grid", (value) => naca4Digits = value);
-gui.addButton("updateGrid", "Update grid", true, "grid", () => {
-  updateGridBoundaries(gui.io.objectType.value, gui.io.gridType.value);
-  prepareGrid();
-});
+
+// all of these are applied when updating the grid
+const cellLimits = { min: 124, max: 2044, step: 16, float: 0 }; // multiples of the workgroup size after adding ghost cells
+gui.addNumericInput("cellsX", false, "Cells around object", { ...cellLimits, val: simulationDomain[0] }, "grid", () => {});
+gui.addNumericInput("cellsY", false, "Cells outward", { ...cellLimits, val: simulationDomain[1] }, "grid", () => {});
+gui.addNumericInput("domainWidth", false, "Domain width", { min: 2.5, max: 100, step: 0.5, val: outerBoundarySize[0] * 2, float: 1 }, "grid", () => {},
+  "Same units as the default view, which is 2 high");
+gui.addNumericInput("domainHeight", false, "Domain height", { min: 0.5, max: 100, step: 0.5, val: outerBoundarySize[1] * 2, float: 1 }, "grid", () => {},
+  "Same units as the default view, which is 2 high");
+
+// read a number from the UI, move it to the closest allowed value
+function readGridInput(id, { min, max, step }, fallback) {
+  const value = parseFloat(gui.io[id].value);
+  const steps = step ? Math.round((value - min) / step) * step + min : value;
+  return gui.io[id].value = Number.isFinite(value) ? Math.max(min, Math.min(max, steps)) : fallback;
+}
+
+// apply the grid settings from the UI, updates run one after another since changing the resolution takes a few frames
+let gridUpdates; // will be set in main.js, resolves after the simulation has started
+function updateGrid() {
+  return gridUpdates = gridUpdates.then(async () => {
+    const cells = ["cellsX", "cellsY"].map((id, i) => readGridInput(id, cellLimits, simulationDomain[i]));
+    outerBoundarySize = [
+      readGridInput("domainWidth", { min: 2.5, max: 100 }, outerBoundarySize[0] * 2) / 2,
+      readGridInput("domainHeight", { min: 0.5, max: 100 }, outerBoundarySize[1] * 2) / 2,
+    ];
+    const resized = cells.some((n, i) => n !== simulationDomain[i]);
+    if (resized) {
+      await stopSimulation();
+      // keep the time per frame about the same
+      const [oldM, oldN] = simulationDomain;
+      if (autoStepsPerFrame) stepsPerFrame = Math.max(1, Math.round(stepsPerFrame * oldM * oldN / (cells[0] * cells[1])));
+      setGridResolution(cells.map((n) => n + 2 * ghostCells));
+    }
+    updateGridBoundaries(gui.io.objectType.value, gui.io.gridType.value);
+    if (resized) await main();
+    else prepareGrid();
+  });
+}
+gui.addButton("updateGrid", "Update grid", true, "grid", updateGrid);

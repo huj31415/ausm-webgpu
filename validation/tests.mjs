@@ -39,6 +39,20 @@ async function wallLeakage(app) {
   return leakage / app.run("inRho * actualInflowVel * currentObject.height");
 }
 
+// number of cells that don't have the right orientation
+async function countInvertedCells(app) {
+  const grid = await app.read("gridPoints0");
+  const point = (x, y) => grid.subarray(app.vertexIndex(x, y), app.vertexIndex(x, y) + 2);
+  let inverted = 0;
+  for (let y = 0; y < app.N; y++) {
+    for (let x = 0; x < app.M; x++) {
+      const [a, b, c, d] = [point(x, y), point(x + 1, y), point(x, y + 1), point(x + 1, y + 1)];
+      if (!((d[0] - a[0]) * (c[1] - b[1]) - (c[0] - b[0]) * (d[1] - a[1]) < 0)) inverted++;
+    }
+  }
+  return inverted;
+}
+
 const tests = {
   // every cell has to be closed and have the same orientation, at the resolution that the app uses
   async grid() {
@@ -47,24 +61,44 @@ const tests = {
       for (const object of objects) {
         app.run(`updateGridBoundaries("${object}", "${gridType}"); prepareGrid()`);
         await app.idle();
-        const grid = await app.read("gridPoints0");
         const normals = await app.read("faceNormals");
-        const point = (x, y) => grid.subarray(app.vertexIndex(x, y), app.vertexIndex(x, y) + 2);
         const normal = (x, y, isEta) => normals.subarray(app.vertexIndex(x, y) + 2 * isEta, app.vertexIndex(x, y) + 2 * isEta + 2);
-        let [inverted, openness] = [0, 0];
+        let openness = 0;
         for (let y = 0; y < app.N; y++) {
           for (let x = 0; x < app.M; x++) {
-            const [a, b, c, d] = [point(x, y), point(x + 1, y), point(x, y + 1), point(x + 1, y + 1)];
-            if ((d[0] - a[0]) * (c[1] - b[1]) - (c[0] - b[0]) * (d[1] - a[1]) >= 0) inverted++;
             const faces = [normal(x, y, 0), normal(x + 1, y, 0), normal(x, y, 1), normal(x, y + 1, 1)];
             const sum = [0, 1].map((axis) => faces[1][axis] - faces[0][axis] + faces[3][axis] - faces[2][axis]);
             openness = Math.max(openness, Math.hypot(...sum) / max(faces.map((face) => Math.hypot(...face))));
           }
         }
-        check(`${gridType} ${object}, inverted cells`, inverted, 0);
+        check(`${gridType} ${object}, inverted cells`, await countInvertedCells(app), 0);
         check(`${gridType} ${object}, sum of normals`, openness, 1e-4);
       }
     }
+    checkErrors(app);
+  },
+
+  // change the resolution and domain size while running, using the inputs in the UI
+  async resize() {
+    const app = await loadApp();
+    await app.frames(2, 20);
+    for (const [inputs, cells] of [
+      [{ cellsX: 508, cellsY: 252, domainWidth: 20, domainHeight: 16, objectType: "naca-4", gridType: "C-grid" }, [508, 252]],
+      [{ cellsX: 130, cellsY: 1, domainWidth: 1, domainHeight: 2, objectType: "circle", gridType: "O-grid" }, [124, 124]], // moved to allowed values
+      [{ cellsX: 252, cellsY: 188, domainWidth: 40, domainHeight: 40, objectType: "polygon", gridType: "O-grid" }, [252, 188]],
+    ]) {
+      await app.updateGrid(inputs);
+      const name = `${app.M}x${app.N} cells, ${app.io.domainWidth.value}x${app.io.domainHeight.value} domain`;
+      check(`${name}, difference from expected cells`, Math.abs(app.M - cells[0]) + Math.abs(app.N - cells[1]), 0);
+      check(`${name}, inverted cells`, await countInvertedCells(app), 0);
+      await app.frames(20, 50);
+      await app.updateOutputs();
+      check(`${name}, wall leakage`, app.run("errorHistory.samples.at(-1).leak"), 1e-4);
+      check(`${name}, invalid states`, (await app.read("state")).filter(Number.isNaN).length, 0);
+    }
+    // two updates at the same time
+    await Promise.all([app.updateGrid({ cellsX: 508 }), app.updateGrid({ cellsX: 252, cellsY: 252 })]);
+    await app.frames(2, 20);
     checkErrors(app);
   },
 
@@ -97,7 +131,7 @@ const tests = {
       for (const [solver, [shader, reference]] of Object.entries(solvers)) {
         const pipeline = device.createComputePipeline({
           layout: "auto",
-          compute: { module: device.createShaderModule({ code: run(shader) }), constants: { WG_X: 16, WG_Y: 16 } },
+          compute: { module: device.createShaderModule({ code: run(shader) }), constants: { WG_X: 16, WG_Y: 16, STRIDE: run("totalCellCount[0]") } },
         });
         const encoder = device.createCommandEncoder();
         const pass = encoder.beginComputePass();
@@ -275,7 +309,7 @@ const tests = {
     const app = await loadApp();
     for (const name of app.run("Object.keys(validationCases)")) {
       app.io.validationCase.value = name;
-      app.callbacks.runValidation();
+      await app.callbacks.runValidation();
       const updates = name === "Cylinder, Mach 0.3" ? 120 : 60; // pressure waves from the start take longer to leave in slow flow
       for (let i = 0; i < updates; i++) {
         await app.frames(5, 50);

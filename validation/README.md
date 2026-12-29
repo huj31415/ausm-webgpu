@@ -17,6 +17,7 @@ node tests.mjs flux diamond
 | --- | --- |
 | `flux` | Every flux function against a separate double precision version (`reference.mjs`), for random states |
 | `grid` | No inverted cells and closed cells, for all objects with both grid types |
+| `resize` | Changing the resolution and domain size while running |
 | `freestream` | Uniform flow stays uniform when the object is removed |
 | `seam` | Both sides of the seam are in the same place and have the same fluxes |
 | `vortex` | A vortex crosses the seam without changing, and the error decreases with resolution |

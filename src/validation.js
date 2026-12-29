@@ -133,18 +133,16 @@ const errorSeries = Object.freeze([
 
 gui.addGroup("validation", "Validation");
 gui.addDropdown("validationCase", "Test case", Object.keys(validationCases), "validation", null, () => {});
-gui.addButton("runValidation", "Run test case", true, "validation", () => {
+gui.addButton("runValidation", "Run test case", true, "validation", async () => {
   const setInput = (id, value) => {
     gui.io[id].value = value;
     gui.io[id].dispatchEvent(new Event(id === "objectType" ? "change" : "input"));
   };
   Object.entries(validationCases[gui.io.validationCase.value]).forEach(([id, value]) => setInput(id, value));
   setInput("cflFactor", 1);
-  updateGridBoundaries(gui.io.objectType.value, gui.io.gridType.value);
-  prepareGrid();
+  await updateGrid();
   // start at the final velocity, reaches steady state sooner than accelerating from rest
   prepareState(inflowMach * Math.sqrt(gamma * inPressure / inRho));
-  if (autoStepsPerFrame) stepsPerFrame = 1; // dt is updated every frame, and the flow changes quickly at the start
   paused = false;
 });
 gui.addStringOutput("exactName", "Exact solution", "", "validation");

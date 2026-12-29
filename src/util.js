@@ -27,6 +27,7 @@ uni.addUniform("visMultiplier", "f32");
 
 uni.addUniform("wallRange", "vec2f"); // cells along the bottom edge of the grid that touch the object
 uni.addUniform("isCGrid", "f32");
+uni.addUniform("growthRatio", "f32"); // height of each cell relative to the one below it
 
 uni.finalize();
 
@@ -60,7 +61,6 @@ const storage = {
   fluxY: null,
 
   // CFL
-  waveSpeeds: null, // f32 (M)x(N)
   maxWaveSpeed: null, // 1*u32 for dt
 
   // visualization
@@ -84,6 +84,7 @@ let stepsPerFrame = 70;
 let autoStepsPerFrame = true;
 let totalSteps = 0; // since the last restart
 let cflFactor = 1.5;
+const dtUpdateInterval = 10; // steps
 
 // will be set in main.js after pipelines are created
 let prepareState = () => {};
@@ -150,6 +151,7 @@ gui.addNumericOutput("graphTime", "Draw graph", "us", 2, "perf");
 
 gui.addGroup("grid", "Grid");
 gui.addNDimensionalOutput(["gridResX", "gridResY"], "Grid res", "", ", ", 0, "grid");
+gui.addNDimensionalOutput(["domainX", "domainY"], "Domain size / object length", "", " x ", 1, "grid");
 gui.addNumericOutput("poissonIterations", "Poisson iterations", "", 0, "grid");
 gui.addNumericOutput("gridTime", "Grid gen time", "ms", 2, "grid");
 

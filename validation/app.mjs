@@ -17,8 +17,13 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * @param {string} [options.dir] Project folder
  */
 export async function loadApp({ resolution = [256, 192], features, dir = projectDir } = {}) {
-  const [errors, io, outputs, callbacks, intervals] = [[], {}, {}, {}, []];
-  let frameQueue = [];
+  const [errors, io, outputs, callbacks] = [[], {}, {}, {}];
+  let [frameQueue, intervals] = [new Map(), new Map()];
+  let nextId = 1;
+  const schedule = (map, callback) => {
+    map.set(nextId, callback);
+    return nextId++;
+  };
   let device;
 
   const newCanvas = () => {
@@ -78,10 +83,10 @@ export async function loadApp({ resolution = [256, 192], features, dir = project
     document: { getElementById: (id) => elements[id] ??= newCanvas() },
     navigator: { gpu: { getPreferredCanvasFormat: () => "bgra8unorm", requestAdapter } },
     alert: (message) => errors.push(message),
-    requestAnimationFrame: (callback) => frameQueue.push(callback),
-    cancelAnimationFrame() {},
-    setInterval: (callback) => intervals.push(callback),
-    clearInterval() {},
+    requestAnimationFrame: (callback) => schedule(frameQueue, callback),
+    cancelAnimationFrame: (id) => frameQueue.delete(id),
+    setInterval: (callback) => schedule(intervals, callback),
+    clearInterval: (id) => intervals.delete(id),
     FileReader: class {},
   });
   const run = (code) => vm.runInContext(code, context);
@@ -99,8 +104,8 @@ export async function loadApp({ resolution = [256, 192], features, dir = project
     }
     vm.runInContext(code, context, { filename: file });
   }
-  for (let i = 0; i < 1000 && !frameQueue.length; i++) await sleep(10);
-  if (!frameQueue.length) throw new Error(`the app didn't start ${errors.join("\n")}`);
+  for (let i = 0; i < 1000 && !frameQueue.size; i++) await sleep(10);
+  if (!frameQueue.size) throw new Error(`the app didn't start ${errors.join("\n")}`);
   run("autoStepsPerFrame = false");
 
   // read a storage buffer or float texture as Float32Array (4 values per texel), works without COPY_SRC
@@ -153,11 +158,18 @@ export async function loadApp({ resolution = [256, 192], features, dir = project
   };
 
   const idle = () => device.queue.onSubmittedWorkDone();
-  const [M, N] = run("simulationDomain");
-  const [stride, ghostCells] = [run("totalCellCount[0]"), run("ghostCells")];
+  const ghostCells = run("ghostCells");
+  let M, N, stride;
+  const updateSize = () => {
+    [M, N] = run("simulationDomain");
+    stride = M + 2 * ghostCells;
+  };
+  updateSize();
   const app = {
-    run, read, idle, callbacks, io, outputs, errors, M, N,
+    run, read, idle, callbacks, io, outputs, errors,
     get device() { return device; },
+    get M() { return M; },
+    get N() { return N; },
     cellIndex: (x, y) => 4 * (x + ghostCells + (y + ghostCells) * stride), // in state
     faceIndex: (x, y) => 4 * (x + y * stride), // in fluxX and fluxY
     vertexIndex: (x, y) => 4 * (x + y * (M + 1)), // in grid textures except gridArea
@@ -167,11 +179,19 @@ export async function loadApp({ resolution = [256, 192], features, dir = project
       run(`stepsPerFrame = ${steps}`);
       for (let i = 0; i < count; i++) {
         const callbacks = frameQueue;
-        frameQueue = [];
+        frameQueue = new Map();
         callbacks.forEach((callback) => callback(performance.now()));
         await idle();
         await sleep(0);
       }
+    },
+
+    // press "Update grid" after changing inputs, e.g. { cellsX: 252, domainWidth: 10 }
+    async updateGrid(inputs) {
+      Object.entries(inputs).forEach(([id, value]) => io[id].value = value);
+      await callbacks.updateGrid();
+      await idle();
+      updateSize();
     },
 
     // run the functions passed to setInterval, updates the validation outputs

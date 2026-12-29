@@ -2,7 +2,7 @@
 // interior cells are surrounded by 2 ghost cells on every side, filled in by the ghost cell shader before each flux calculation
 // velocity is stored in x and y components, so connecting two edges of the grid is a plain copy regardless of their orientation
 const cellIndexCode = /* wgsl */`
-const STRIDE = ${totalCellCount[0]}u;
+override STRIDE: u32; // cells per row including ghost cells
 const GHOST = ${ghostCells};
 // (0, 0) is the first interior cell, ghost cells are at negative indices and beyond the domain size
 fn cellIndex(cell: vec2i) -> u32 {
@@ -372,23 +372,44 @@ fn main(
 }
 `;
 
-// find minimum CFL value across grid for stable time step
-// Full reduction in 1 dispatch
+// find the largest wave speed / cell size in the grid for a stable time step, run every few steps
+// Full reduction in 1 dispatch, each invocation handles 1 cell (more if there are fewer workgroups)
 // https://developer.download.nvidia.com/assets/cuda/files/reduction.pdf
-// maxWaveSpeed must be cleared before the pass, workgroups run in no particular order so it can't be done in here
+// maxWaveSpeed must be cleared by a separate dispatch before this, workgroups run in no particular order so it can't be done in here
 // read as let dt = uni.cflFactor / bitcast<f32>(maxWaveSpeed);
+const clearMaxWaveSpeedShaderCode = /* wgsl */`
+@group(0) @binding(0) var<storage, read_write> maxWaveSpeed: atomic<u32>;
+
+@compute @workgroup_size(1)
+fn main() {
+  atomicStore(&maxWaveSpeed, 0u);
+}
+`;
 const cflReductionShaderCode = /* wgsl */`
 ${uni.uniformStruct}
+${cellIndexCode}
 
 @group(0) @binding(0) var<uniform> uni: Uniforms;
-@group(0) @binding(1) var<storage, read> cflValues: array<f32>;
-@group(0) @binding(2) var<storage, read_write> maxWaveSpeed: atomic<u32>;
-
-override WG_X: u32;
-override WG_Y: u32;
+@group(0) @binding(1) var<storage, read> state: array<vec4f>;
+@group(0) @binding(2) var faceNormals: texture_2d<f32>; // rgba32float
+@group(0) @binding(3) var gridArea: texture_2d<f32>;    // r32float
+@group(0) @binding(4) var<storage, read_write> maxWaveSpeed: atomic<u32>;
 
 const blockSize = 256u;
 var<workgroup> wgShared: array<f32, blockSize>;
+
+fn waveSpeed(cell: vec2u) -> f32 {
+  let Q = state[cellIndex(vec2i(cell))];
+  let velocity = Q.yz / Q.x;
+  let pressure = max(1e-7, (Q.w - 0.5 * Q.x * dot(velocity, velocity)) * (uni.gamma - 1.0)); // same floor as fluxes, avoids NaN dt
+  let a = sqrt(uni.gamma * pressure / Q.x);
+
+  let normals = textureLoad(faceNormals, cell, 0);
+  let normalsRight = textureLoad(faceNormals, cell + vec2u(1, 0), 0);
+  let normalsUp = textureLoad(faceNormals, cell + vec2u(0, 1), 0);
+  let perimeter = length(normals.xy) + length(normals.zw) + length(normalsRight.xy) + length(normalsUp.zw);
+  return (length(velocity) + a) * perimeter / (2.0 * textureLoad(gridArea, cell, 0).x);
+}
 
 @compute @workgroup_size(blockSize)
 fn main(
@@ -397,13 +418,10 @@ fn main(
   @builtin(num_workgroups) nwg: vec3u
 ) {
   let lidx = lid.x;
-  var i = gid.x;
+  let simDomain = vec2u(uni.simDomain);
   var acc = 0.0;
-  let arraySize = u32(uni.simDomain.x) * u32(uni.simDomain.y);
-  let stride = blockSize * nwg.x;
-  while (i < arraySize) {
-    acc = max(acc, cflValues[i]);
-    i += stride;
+  for (var i = gid.x; i < simDomain.x * simDomain.y; i += blockSize * nwg.x) {
+    acc = max(acc, waveSpeed(vec2u(i % simDomain.x, i / simDomain.x)));
   }
   wgShared[lidx] = acc;
 
@@ -424,7 +442,6 @@ fn main(
 
 // visualization shader, run for each cell and the first layer of ghost cells, which are needed for interpolating across connected edges
 // read state and other variables to calculate color based on display mode
-// also calculates wave speeds for CFL condition and stores in buffer for reduction
 // run once per frame after state update
 const visualizationShaderCode = /* wgsl */`
 ${uni.uniformStruct}
@@ -432,11 +449,8 @@ ${cellIndexCode}
 
 @group(0) @binding(0) var<uniform> uni: Uniforms;
 @group(0) @binding(1) var<storage, read> state: array<vec4f>;
-@group(0) @binding(2) var faceNormals: texture_2d<f32>; // rgba32float
-@group(0) @binding(3) var gridArea: texture_2d<f32>;   // r32float
-@group(0) @binding(4) var vis: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(5) var<storage, read_write> waveSpeeds: array<f32>;
-@group(0) @binding(6) var gridPoints: texture_2d<f32>; // rg32float
+@group(0) @binding(2) var gridPoints: texture_2d<f32>; // rg32float
+@group(0) @binding(3) var vis: texture_storage_2d<rgba8unorm, write>;
 
 override WG_X: u32;
 override WG_Y: u32;
@@ -459,7 +473,6 @@ fn main(
   let simDomain = vec2i(uni.simDomain);
   let cell = vec2i(gid.xy) - GHOST;
   if (any(cell < vec2i(-1)) || any(cell > simDomain)) { return; }
-  let isInterior = all(cell >= vec2i(0)) && all(cell < simDomain);
   let index = cellIndex(cell);
 
   let state0 = state[index];
@@ -471,16 +484,6 @@ fn main(
   let inTemp = uni.inPressure / uni.inRho;
   let a = sqrt(uni.gamma * temperature);
   let speed = length(velocity);
-
-  if (isInterior) {
-    // calculate wave speed for CFL condition, store in buffer for reduction
-    let normals = textureLoad(faceNormals, cell, 0);
-    let normalsRight = textureLoad(faceNormals, cell + vec2i(1, 0), 0);
-    let normalsUp = textureLoad(faceNormals, cell + vec2i(0, 1), 0);
-    let perimeter = length(normals.xy) + length(normals.zw) + length(normalsRight.xy) + length(normalsUp.zw);
-    let area = textureLoad(gridArea, cell, 0).x;
-    waveSpeeds[u32(cell.x + cell.y * simDomain.x)] = (speed + a) * perimeter / (2.0 * area);
-  }
 
   var color: vec4f;
 

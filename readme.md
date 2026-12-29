@@ -6,11 +6,12 @@ This project implements AUSM-family finite volume schemes on curvilinear body-fi
 ### Features
 * O-grid and C-grid generation using elliptic PDE
   * The C-grid seam starts at the trailing edge and follows its direction
+  * Adjustable resolution and domain size, cells stay clustered around the object in larger domains
 * SLAU2, SLAU, AUSM<sup>+</sup>-up implementations
   * Supports all-speed flows, from Mach 0.1 to 10+
 * MUSCL reconstructed interface states for sharper shocks
 * TVD RK3 explicit time integration
-* Automatic CFL-based dt calculation
+* Automatic CFL-based dt calculation, updated every 10 steps
 * Automatic steps/frame adjustment based on frame rate
 * NACA 4-digit airfoil generator
 * Airfoil .dat loader, supports Selig and Lednicer formats

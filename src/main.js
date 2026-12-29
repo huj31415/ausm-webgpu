@@ -105,14 +105,9 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
   storage.validationRows = newStorageBuffer("validationRows", simulationDomain[1] * 16);
   storage.validationMetrics = newStorageBuffer("validationMetrics", 32, GPUBufferUsage.COPY_SRC);
 
-  storage.waveSpeeds = device.createBuffer({
-    size: simulationDomain[0] * simulationDomain[1] * 4,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    label: "waveSpeeds buffer"
-  });
   storage.maxWaveSpeed = device.createBuffer({
     size: 4,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, // COPY_DST needed for clearBuffer
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.UNIFORM,
     label: "maxWaveSpeed buffer"
   });
 
@@ -138,7 +133,9 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
   const uniformBuffer = uni.createBuffer(device);
   const graphUniformBuffer = graphUni.createBuffer(device);
 
-  const newComputePipeline = (shaderCode, name, layout = "auto", constants = { WG_X: wg_x, WG_Y: wg_y }) =>
+  // only pass the constants that the shader declares, others cause an error
+  const shaderConstants = Object.entries({ WG_X: wg_x, WG_Y: wg_y, STRIDE: totalCellCount[0] });
+  const newComputePipeline = (shaderCode, name, layout = "auto") =>
     device.createComputePipeline({
       layout: layout,
       compute: {
@@ -146,7 +143,7 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
           code: shaderCode,
           label: `${name} compute module`
         }),
-        constants: constants,
+        constants: Object.fromEntries(shaderConstants.filter(([constant]) => shaderCode.includes(`override ${constant}:`))),
         entryPoint: 'main'
       },
       label: `${name} compute pipeline`
@@ -200,7 +197,7 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
     label: "prepare state compute bind group"
   });
 
-  const ghostCellComputePipeline = newComputePipeline(ghostCellShaderCode, "ghost cell", "auto", {});
+  const ghostCellComputePipeline = newComputePipeline(ghostCellShaderCode, "ghost cell");
   const ghostCellBindGroup = (stateBuffer) => device.createBindGroup({
     layout: ghostCellComputePipeline.getBindGroupLayout(0),
     entries: [
@@ -273,22 +270,29 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
     entries: [
       { binding: 0, resource: { buffer: uniformBuffer } },
       { binding: 1, resource: { buffer: storage.state } },
-      { binding: 2, resource: textureViews.faceNormals },
-      { binding: 3, resource: textureViews.gridArea },
-      { binding: 4, resource: textureViews.vis },
-      { binding: 5, resource: { buffer: storage.waveSpeeds } },
-      { binding: 6, resource: textureViews.gridPoints0 },
+      { binding: 2, resource: textureViews.gridPoints0 },
+      { binding: 3, resource: textureViews.vis },
     ],
     label: "visualization compute bind group"
   });
 
+  const clearMaxWaveSpeedComputePipeline = newComputePipeline(clearMaxWaveSpeedShaderCode, "clear max wave speed");
+  const clearMaxWaveSpeedBindGroup = device.createBindGroup({
+    layout: clearMaxWaveSpeedComputePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: storage.maxWaveSpeed } },
+    ],
+    label: "clear max wave speed compute bind group"
+  });
   const cflReductionComputePipeline = newComputePipeline(cflReductionShaderCode, "CFL reduction");
   const cflReductionBindGroup = device.createBindGroup({
     layout: cflReductionComputePipeline.getBindGroupLayout(0),
     entries: [
       { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: { buffer: storage.waveSpeeds } },
-      { binding: 2, resource: { buffer: storage.maxWaveSpeed } },
+      { binding: 1, resource: { buffer: storage.state } },
+      { binding: 2, resource: textureViews.faceNormals },
+      { binding: 3, resource: textureViews.gridArea },
+      { binding: 4, resource: { buffer: storage.maxWaveSpeed } },
     ],
     label: "CFL reduction compute bind group"
   });
@@ -411,7 +415,7 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
   });
 
   // error measurements for validation
-  const validationRowComputePipeline = newComputePipeline(validationRowShaderCode, "validation row", "auto", {});
+  const validationRowComputePipeline = newComputePipeline(validationRowShaderCode, "validation row");
   const validationRowBindGroup = device.createBindGroup({
     layout: validationRowComputePipeline.getBindGroupLayout(0),
     entries: [
@@ -424,7 +428,7 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
     ],
     label: "validation row compute bind group"
   });
-  const validationSumComputePipeline = newComputePipeline(validationSumShaderCode, "validation sum", "auto", {});
+  const validationSumComputePipeline = newComputePipeline(validationSumShaderCode, "validation sum");
   const validationSumBindGroup = device.createBindGroup({
     layout: validationSumComputePipeline.getBindGroupLayout(0),
     entries: [
@@ -470,7 +474,6 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
   const computeTimingHelper = new TimingHelper(device);
   const renderTimingHelper = new TimingHelper(device);
   const postprocessingTimingHelper = new TimingHelper(device);
-  const gridTimingHelper = new TimingHelper(device);
   const forceCalcTimingHelper = new TimingHelper(device);
   const graphTimingHelper = new TimingHelper(device);
 
@@ -489,10 +492,10 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
     pass.dispatchWorkgroups(...dispatchSize);
   }
 
-  // update visualization and wave speeds from the latest state, then find the max wave speed for the next dt
+  // find the max wave speed of the latest state for the next dt
   const cflDispatchSize = [Math.ceil(simulationDomain[0] * simulationDomain[1] / 256)];
-  function dispatchVisAndCFL(pass) {
-    dispatchVis(pass);
+  function dispatchCFL(pass) {
+    dispatch(pass, clearMaxWaveSpeedComputePipeline, clearMaxWaveSpeedBindGroup, [1]);
     dispatch(pass, cflReductionComputePipeline, cflReductionBindGroup, cflDispatchSize);
   }
   function dispatchVis(pass) {
@@ -537,10 +540,9 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
     const statePrepPass = encoder.beginComputePass();
     dispatch(statePrepPass, prepareStateComputePipeline, prepareStateBindGroup, totalDispatchSize);
     statePrepPass.end();
-    // update visualization for initial state and run CFL calculation before sim runs
-    encoder.clearBuffer(storage.maxWaveSpeed);
+    // update visualization for initial state
     const postPass = encoder.beginComputePass();
-    dispatchVisAndCFL(postPass);
+    dispatchVis(postPass);
     postPass.end();
     device.queue.submit([encoder.finish()]);
   }
@@ -563,7 +565,8 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
     );
     device.queue.writeBuffer(storage.ghostCells, 0, ghostCellData);
 
-    const encoder = device.createCommandEncoder();
+    const startTime = performance.now();
+    let encoder = device.createCommandEncoder();
 
     // create initial guess using linear interpolation
     const initGuessPass = encoder.beginComputePass();
@@ -575,19 +578,27 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
       gridVertexCount
     );
     // iteratively solve elliptic Poisson equation to smooth the grid
-    const gridSolveAndFinalizePass = gridTimingHelper.beginComputePass(encoder);
-    for (let i = 0; i < maxPoissonIterations; i++) {
-      dispatch(gridSolveAndFinalizePass, gridEllipticPoissonComputePipeline, gridEllipticPoissonBindGroups[pingPongIndex], gridDispatchSize);
-      pingPongIndex = 1 - pingPongIndex;
+    // submit in small batches, large grids take seconds and would block the browser or get stopped by the GPU driver
+    const batchSize = 200;
+    for (let i = 0; i < maxPoissonIterations; i += batchSize) {
+      const poissonPass = encoder.beginComputePass();
+      for (let j = i; j < Math.min(i + batchSize, maxPoissonIterations); j++) {
+        dispatch(poissonPass, gridEllipticPoissonComputePipeline, gridEllipticPoissonBindGroups[pingPongIndex], gridDispatchSize);
+        pingPongIndex = 1 - pingPongIndex;
+      }
+      poissonPass.end();
+      device.queue.submit([encoder.finish()]);
+      encoder = device.createCommandEncoder();
     }
     poissonIterations = maxPoissonIterations;
 
     // finalize grid by computing cell areas and face normals
-    dispatch(gridSolveAndFinalizePass, gridFinalizeComputePipeline, gridFinalizeBindGroup, gridDispatchSize);
-    gridSolveAndFinalizePass.end();
+    const finalizePass = encoder.beginComputePass();
+    dispatch(finalizePass, gridFinalizeComputePipeline, gridFinalizeBindGroup, gridDispatchSize);
+    finalizePass.end();
 
     device.queue.submit([encoder.finish()]);
-    gridTimingHelper.getResult().then(gpuTime => gui.io.gridTime(gpuTime / 1e6));
+    device.queue.onSubmittedWorkDone().then(() => gui.io.gridTime(performance.now() - startTime));
     prepareState();
   };
 
@@ -624,13 +635,14 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
     if (run) {
       const computePass = computeTimingHelper.beginComputePass(encoder);
       for (let i = 0; i < stepsPerFrame; i++) {
+        // run CFL every 10 iterations to adjust dt
+        if (i % dtUpdateInterval === 0) dispatchCFL(computePass);
+
         for (const stage of rkStages) {
           dispatch(computePass, ghostCellComputePipeline, stage.ghostCellBindGroup, ghostCellDispatchSize);
           dispatch(computePass, fluxComputePipeline, stage.fluxBindGroup, gridDispatchSize);
           dispatch(computePass, stage.integrationPipeline, stage.integrationBindGroup);
         }
-
-        // run CFL every 10 iterations to adjust dt
       }
       totalSteps += stepsPerFrame;
       // update inflow velocity, will be 1 frame behind
@@ -641,10 +653,9 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
 
       computePass.end();
       cflReader.recordCopy(encoder, storage.maxWaveSpeed);
-      encoder.clearBuffer(storage.maxWaveSpeed);
 
       const postPass = postprocessingTimingHelper.beginComputePass(encoder);
-      dispatchVisAndCFL(postPass);
+      dispatchVis(postPass);
       // only measure errors again after the previous measurement has been read
       const measureErrors = metricsReader.pendingCopies === 0;
       if (measureErrors) dispatchValidation(postPass);
@@ -658,7 +669,7 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
 
     renderPassDescriptor.colorAttachments[0].view = context.getCurrentTexture().createView();
     const renderPass = renderTimingHelper.beginRenderPass(encoder, renderPassDescriptor);
-    renderPass.setPipeline(renderPipelines[gridDisplayMode]);
+    renderPass.setPipeline(renderPipelines[gridDisplayProperties[gridDisplayMode][0]]);
     renderPass.setBindGroup(0, renderBindGroup);
     renderPass.draw(numVertices);
     renderPass.end();
@@ -738,9 +749,15 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
   rafId = requestAnimationFrame(render);
 }
 
+// stop before recreating everything for a new grid resolution
+async function stopSimulation() {
+  cancelAnimationFrame(rafId);
+  clearInterval(perfIntId);
+  await device.queue.onSubmittedWorkDone(); // buffers that are still being read can't be destroyed
+}
+
 uni.values.zoom.set([1.0]);
 uni.values.pan.set([0.0, 0.0]);
-uni.values.simDomain.set(simulationDomain);
 uni.values.maxdt.set([maxdt]);
 uni.values.inflowV.set([0, 0]);
 uni.values.gamma.set([gamma]);
@@ -755,4 +772,4 @@ uni.values.visMultiplier.set([1.0]);
 
 gui.updateAllVisibility();
 
-main()
+gridUpdates = main();
