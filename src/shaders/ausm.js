@@ -1,8 +1,21 @@
+// state is a (M+4)x(N+4) buffer of vec4f: rho, rho*u, rho*v, rho*E
+// interior cells are surrounded by 2 ghost cells on every side, filled in by the ghost cell shader before each flux calculation
+// velocity is stored in x and y components, so connecting two edges of the grid is a plain copy regardless of their orientation
+const cellIndexCode = /* wgsl */`
+const STRIDE = ${totalCellCount[0]}u;
+const GHOST = ${ghostCells};
+// (0, 0) is the first interior cell, ghost cells are at negative indices and beyond the domain size
+fn cellIndex(cell: vec2i) -> u32 {
+  return u32(cell.x + GHOST) + u32(cell.y + GHOST) * STRIDE;
+}
+`;
+
 const prepareStateShaderCode = /* wgsl */`
 ${uni.uniformStruct}
+${cellIndexCode}
 
 @group(0) @binding(0) var<uniform> uni: Uniforms;
-@group(0) @binding(1) var state: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(1) var<storage, read_write> state: array<vec4f>;
 
 override WG_X: u32;
 override WG_Y: u32;
@@ -11,22 +24,185 @@ override WG_Y: u32;
 fn main(
   @builtin(global_invocation_id) gid: vec3u
 ) {
-  // initialize interior state to air at rest
-  let rhoE = uni.inPressure / (uni.gamma - 1.0);
-  textureStore(state, gid.xy, vec4f(uni.inRho, 0.0, 0.0, rhoE));
+  if (gid.x >= STRIDE) { return; }
+  // initialize to uniform flow, usually at rest
+  let rhoE = uni.inPressure / (uni.gamma - 1.0) + 0.5 * uni.inRho * dot(uni.inflowV, uni.inflowV);
+  state[gid.x + gid.y * STRIDE] = vec4f(uni.inRho, uni.inRho * uni.inflowV, rhoE); // + 1000 * f32(all(abs(vec2u(gid.x, gid.y - 192)) < vec2u(10, 10))))); // generate a blast wave
 }
 `;
 
-// handle boundary "ghost cells", run for all cells (ghost + domain)
-// object boundary - 1 ghost cell, reflect normal velocity
-// outer boundary - 2 ghost cells for 2nd order muscl
-const boundaryShaderCode = /* wgsl */`
+// fill in ghost cells, run for each entry in the ghost cell list built by buildGhostCells() in grid.js
+// the list describes how the grid is connected, so the rest of the solver doesn't need to know the grid layout
+// runs in place: only interior cells are read and only ghost cells are written
+const ghostCellShaderCode = /* wgsl */`
 ${uni.uniformStruct}
+
+struct GhostCell {
+  ghost: u32, // index of the ghost cell
+  donor: u32, // index of the interior cell it gets its state from
+  face: u32,  // boundary face, x | y << 16
+  flags: u32, // bits 0-1: type, bit 2: 0 = xi face, 1 = eta face, bit 3: outward normal points along -xi/-eta, bit 4: outer layer
+};
+const CONNECTED = ${ghostTypes.connected}u;
+const WALL = ${ghostTypes.wall}u;
+
 @group(0) @binding(0) var<uniform> uni: Uniforms;
-@group(0) @binding(1) var gridPoints: texture_2d<f32>; // rg32float
-@group(0) @binding(2) var gridBoundaries: texture_2d<i32>; // rg16sint
-@group(0) @binding(3) var stateIn: texture_2d<f32>;   // rgba32float
-@group(0) @binding(4) var stateOut: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(1) var<storage, read> ghostCells: array<GhostCell>;
+@group(0) @binding(2) var faceNormals: texture_2d<f32>; // rgba32float
+@group(0) @binding(3) var<storage, read_write> state: array<vec4f>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(global_invocation_id) gid: vec3u
+) {
+  if (gid.x >= arrayLength(&ghostCells)) { return; }
+  let cell = ghostCells[gid.x];
+  let interiorState = state[cell.donor];
+  let boundaryType = cell.flags & 3u;
+
+  if (boundaryType == CONNECTED) {
+    state[cell.ghost] = interiorState;
+    return;
+  }
+
+  // outward pointing normal
+  let normals = textureLoad(faceNormals, vec2u(cell.face & 0xffffu, cell.face >> 16u), 0);
+  let normal = normalize(select(normals.xy, normals.zw, (cell.flags & 4u) != 0u)) * select(1.0, -1.0, (cell.flags & 8u) != 0u);
+  let rho_int = interiorState.x;
+  let u_int = interiorState.yz / rho_int;
+
+  if (boundaryType == WALL) {
+    // slip condition - reflect velocity across wall, KE doesn't change
+    state[cell.ghost] = vec4f(rho_int, reflect(u_int, normal) * rho_int, interiorState.w);
+    return;
+  }
+
+  // farfield
+  var ghostState: vec4f;
+  let u_normal_inf = dot(normal, uni.inflowV); // negative for inflow, positive for outflow
+  if (u_normal_inf < 0.0) {
+    // inflow
+    ghostState = uni.inState;
+  } else {
+    // outflow, number of incoming characteristics depends on the Mach number normal to the boundary
+    let gammaMinus1Inv = 1.0 / (uni.gamma - 1.0);
+    let u_int2 = dot(u_int, u_int);
+    let P_int = max(1e-7, (interiorState.w - 0.5 * u_int2 * rho_int) * (uni.gamma - 1.0));
+    let a_int = sqrt(uni.gamma * P_int / rho_int);
+    let a_inf = sqrt(uni.gamma * uni.inPressure / uni.inRho);
+    let u_normal_int = dot(u_int, normal);
+
+    if (u_normal_int >= a_int) {
+      // supersonic outflow, nothing propagates back in, copy interior state
+      ghostState = interiorState;
+    } else if (u_normal_inf < a_inf) {
+      // subsonic outflow using Riemann invariants: outgoing from interior, incoming from freestream
+      let J_int = u_normal_int + 2 * a_int * gammaMinus1Inv;
+      let J_ext = u_normal_inf - 2 * a_inf * gammaMinus1Inv;
+
+      // velocity in normal direction from Riemann invariants, tangential velocity and entropy from interior
+      let u_normal_ghost = 0.5 * (J_int + J_ext);
+      let a_ghost = max(a_int * 0.1, 0.25 * (J_int - J_ext) * (uni.gamma - 1.0));
+      let rho_ghost = max(1e-6, rho_int * pow(a_ghost / a_int, 2.0 * gammaMinus1Inv));
+
+      let vel_ghost = (u_normal_ghost - u_normal_int) * normal + u_int;
+      let rhoE_ghost = max(1e-6, (rho_ghost * a_ghost * a_ghost) / uni.gamma) * gammaMinus1Inv + 0.5 * rho_ghost * dot(vel_ghost, vel_ghost);
+
+      ghostState = vec4f(rho_ghost, vel_ghost * rho_ghost, rhoE_ghost);
+    } else {
+      // subsonic pocket (e.g. wake) leaving through a supersonic freestream boundary, fix pressure to ambient
+      let ambientRhoE = uni.inPressure * gammaMinus1Inv + 0.5 * rho_int * u_int2;
+      ghostState = vec4f(interiorState.xyz, ambientRhoE);
+    }
+    if ((cell.flags & 16u) != 0u) {
+      ghostState = 2.0 * ghostState - interiorState; // for 2nd order extrapolation in muscl
+    }
+  }
+  state[cell.ghost] = ghostState;
+}
+`;
+
+// calculate fluxes through all faces, run for each vertex
+// fluxX: face between cells (x-1, y) and (x, y), fluxY: face between cells (x, y-1) and (x, y)
+// interface states are (rho, u, v, p) with u normal and v tangential to the face
+// walls need no special treatment here: the ghost states are mirror images, so the normal velocities and mass fluxes cancel out
+const fluxShaderCode = (interfaceFluxCode) => /* wgsl */`
+${uni.uniformStruct}
+${cellIndexCode}
+
+@group(0) @binding(0) var<uniform> uni: Uniforms;
+@group(0) @binding(1) var faceNormals: texture_2d<f32>; // rgba32float
+@group(0) @binding(2) var<storage, read> state: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> fluxX: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> fluxY: array<vec4f>;
+
+const epsilon = 1e-6;
+
+// conservative variables to primitive variables aligned with the face
+fn loadPrimitive(index: u32, normal: vec2f, tangent: vec2f) -> vec4f {
+  let Q = state[index];
+  let vel = Q.yz / Q.x;
+  let p = max(1e-7, (Q.w - 0.5 * Q.x * dot(vel, vel)) * (uni.gamma - 1.0));
+  return vec4f(Q.x, dot(vel, normal), dot(vel, tangent), p);
+}
+
+// limiters are zero at extrema (r < 0), required for TVD and keeps reconstructed density and pressure positive
+fn vanLeerLimiter(ratio: vec4f) -> vec4f {
+  let r = max(ratio, vec4f(0.0));
+  return 2.0 * r / (1.0 + r);
+}
+
+fn vanAlbadaLimiter(ratio: vec4f) -> vec4f {
+  let r = max(ratio, vec4f(0.0));
+  let r2 = r * r;
+  return (r2 + r) / (r2 + 1.0);
+}
+
+// mass flux and pressure at the interface
+fn interfaceFlux(L: vec4f, R: vec4f) -> vec2f {
+  let gammaMinus1 = uni.gamma - 1.0;
+  let rho_L = L.x;
+  let rho_R = R.x;
+  let u_L = L.y;
+  let u_R = R.y;
+  let p_L = L.w;
+  let p_R = R.w;
+${interfaceFluxCode}
+  return vec2f(mdot, P_interface);
+}
+
+// index: cell on the + side of the face, offset: distance between neighboring cells across the face in the state buffer
+// faceNormal: normal vector multiplied by face length
+fn faceFlux(index: u32, offset: u32, faceNormal: vec2f) -> vec4f {
+  let faceLength = length(faceNormal);
+  let normal = faceNormal / faceLength;
+  let tangent = vec2f(-normal.y, normal.x);
+
+  let W_L2 = loadPrimitive(index - 2 * offset, normal, tangent);
+  var W_L  = loadPrimitive(index - offset, normal, tangent);
+  var W_R  = loadPrimitive(index, normal, tangent);
+  let W_R2 = loadPrimitive(index + offset, normal, tangent);
+
+  if (uni.muscl > 0) {
+    let delta_L = W_L - W_L2;
+    let delta_Face = W_R - W_L;
+    let delta_R = W_R2 - W_R;
+    let denominator = delta_Face * delta_Face + epsilon;
+    W_L += 0.5 * vanAlbadaLimiter((delta_L * delta_Face + epsilon) / denominator) * delta_Face;
+    W_R -= 0.5 * vanAlbadaLimiter((delta_Face * delta_R + epsilon) / denominator) * delta_Face;
+  }
+
+  let massFluxAndPressure = interfaceFlux(W_L, W_R);
+  let mdot = massFluxAndPressure.x;
+
+  // upwind convected quantities: 1, velocity, total enthalpy
+  let W = select(W_R, W_L, mdot > 0.0);
+  let h = uni.gamma / (uni.gamma - 1.0) * W.w / W.x + 0.5 * dot(W.yz, W.yz);
+  let momentumFlux = mdot * W.yz + vec2f(massFluxAndPressure.y, 0.0);
+
+  // rotate back to x and y
+  return faceLength * vec4f(mdot, normal * momentumFlux.x + tangent * momentumFlux.y, mdot * h);
+}
 
 override WG_X: u32;
 override WG_Y: u32;
@@ -36,241 +212,21 @@ fn main(
   @builtin(global_invocation_id) gid: vec3u
 ) {
   let simDomain = vec2u(uni.simDomain);
-  let boundary = textureLoad(gridBoundaries, gid.xy, 0).x;
-  let isObjectBoundary = gid.y == 0;
-  let isOuterBoundary = gid.y > simDomain.y;
-
-  // if (!isObjectBoundary && !isOuterBoundary) { return; } // only compute for ghost cells, skip interior
-
-  let rightIdx = (gid.x + 1) % simDomain.x;
-  
-  let vtxYCoord = clamp(gid.y, 0, simDomain.y);
-  let vtx1 = textureLoad(gridPoints, vec2u(gid.x, vtxYCoord), 0).xy;
-  let vtx2 = textureLoad(gridPoints, vec2u(rightIdx, vtxYCoord), 0).xy;
-  
-  // outward pointing normal
-  let tangent = normalize(vtx1 - vtx2);
-  let normal = vec2f(-tangent.y, tangent.x);
-
-  var ghostState = textureLoad(stateIn, gid.xy, 0); // pass through by default for non-boundary cells, will be overwritten for ghost cells
-
-  if (isObjectBoundary) {
-    // handle object boundary - reflect velocity for slip condition
-    let interiorState = textureLoad(stateIn, vec2u(gid.x, 1), 0);
-    let rho_int = interiorState.x;
-    let u_int = interiorState.yz / rho_int;
-    let ghost_U = reflect(u_int, normal); // reflect velocity across normal
-    // let rhoE = (interiorState.w - 0.5 * dot(u_int, u_int) * rho_int) + 0.5 * rho_int * dot(ghost_U, ghost_U);
-    ghostState = vec4f(rho_int, ghost_U * rho_int, interiorState.w); // reflect velocity, keep other states, KE doesn't change
-  } else if (isOuterBoundary) {
-    // handle outer boundary
-    let interiorState = textureLoad(stateIn, vec2u(gid.x, simDomain.y), 0);
-    let rho_int = interiorState.x;
-    let u_int = interiorState.yz / rho_int;
-    
-    let boundaryInOrOut = dot(normal, uni.inflowV); // negative for inflow, positive for outflow
-    if(boundaryInOrOut < 0.0) {
-      // inflow
-      ghostState = uni.inState;
-    } else {
-      // outflow
-      let gammaMinus1Inv = 1.0 / (uni.gamma - 1.0);
-      let u_int2 = dot(u_int, u_int);
-      let P_int = (interiorState.w - 0.5 * u_int2 * rho_int) * (uni.gamma - 1.0);
-      let a2 = (uni.gamma * P_int) / rho_int;
-      let a2inf = (uni.gamma * uni.inPressure / uni.inRho);
-      let M_int = u_int2 / a2;
-      let M_inf2 = dot(uni.inflowV, uni.inflowV) / a2inf;
-      if (M_int < 1.0 && M_inf2 < 1.0) {
-        // subsonic outflow using Riemann invariant to extrapolate ghost state
-        let u_normal_int = dot(u_int, normal);
-        let u_normal_inf = boundaryInOrOut;
-        let a_int = sqrt(a2);
-        let a_inf = sqrt(a2inf);
-        
-        // Riemann invariants
-        let J_int = u_normal_int + 2 * a_int * gammaMinus1Inv;
-        let J_ext = u_normal_inf - 2 * a_inf * gammaMinus1Inv;
-        
-        // velocity in normal direction from Riemann invariant, tangential velocity from interior
-        let u_normal_ghost = 0.5 * (J_int + J_ext);
-        let a_ghost = max(a_int * 0.1, 0.25 * (J_int - J_ext) * (uni.gamma - 1.0));
-        let X = max(1e-6, a_ghost / a_int);
-        let X2 = X * X;
-        let rho_ghost = max(1e-6, rho_int * X2 * X2 * X); // for gamma = 1.4
-
-        // combine tangential velocity with normal velocity from Riemann
-        let vel_ghost = (u_normal_ghost - u_normal_int) * normal + u_int;
-        let rhoE_ghost = max(1e-6, (rho_ghost * a_ghost * a_ghost) / uni.gamma) * gammaMinus1Inv + 0.5 * rho_ghost * dot(vel_ghost, vel_ghost);
-
-        ghostState = vec4f(rho_ghost, vel_ghost * rho_ghost, rhoE_ghost); // Riemann invariant for normal velocity, copy tangential momentum from interior
-      } else if (M_inf2 > 1.0) {
-        let ambientRhoE = uni.inPressure / (uni.gamma - 1.0) + 0.5 * rho_int * u_int2; //dot(uni.inflowV, uni.inflowV)
-        ghostState = vec4f(interiorState.xyz, ambientRhoE); // fix pressure to ambient for M < 1.0
-      } else {
-        // supersonic outflow, copy interior state
-        ghostState = interiorState;
-      }
-      if (gid.y == simDomain.y + 2) {
-        ghostState = 2.0 * ghostState - interiorState; // for 2nd order extrapolation in muscl
-      }
-    }
-  }
-  textureStore(stateOut, gid.xy, ghostState);
+  if (any(gid.xy > simDomain)) { return; }
+  let index = cellIndex(vec2i(gid.xy));
+  let normals = textureLoad(faceNormals, gid.xy, 0);
+  let faceIndex = gid.x + gid.y * STRIDE;
+  if (gid.y < simDomain.y) { fluxX[faceIndex] = faceFlux(index, 1u, normals.xy); }
+  if (gid.x < simDomain.x) { fluxY[faceIndex] = faceFlux(index, STRIDE, normals.zw); }
 }
-`;
-
-// common to all flux calculations
-// run for each face, Mx(N+1) for vertical faces, (M+1)xN for horizontal faces
-// vertical flux calculated for face between (x, y) and (x, y+1), horizontal flux calculated for face between (x, y) and (x+1, y)
-// vertical - face at a given index is below cell at that index (using shifted index for ghost cells)
-// calculate face normal and left/right rho, u, u_normal, p, h
-const fluxInterfaceStateCode = (vertical) => /* wgsl */`
-${uni.uniformStruct}
-
-@group(0) @binding(0) var<uniform> uni: Uniforms;
-@group(0) @binding(1) var gridPoints: texture_2d<f32>; // rg32float
-@group(0) @binding(2) var gridBoundaries: texture_2d<i32>; // rg16sint
-@group(0) @binding(3) var state: texture_2d<f32>; // rgba32float
-@group(0) @binding(4) var flux: texture_storage_2d<rgba32float, write>;
-
-// shift for ghost cells and account for o-grid wrapping
-fn loadState(idx: vec2i) -> vec4f {
-  let xDim = i32(uni.simDomain.x);
-  // shift up by 1 to account for ghost cells and apply x wrapping, clamp object ghosts for zero gradient
-  let index = vec2i((idx.x + xDim) % xDim, max(idx.y + 1, 0));
-  return textureLoad(state, vec2u(index), 0);
-}
-
-fn toPrimitive(Q: vec4f) -> vec4f {
-  let rho = Q.x;
-  let vel = Q.yz / rho;
-  let p   = max(1e-7, (Q.w - 0.5 * rho * dot(vel, vel)) * (uni.gamma - 1.0));
-  return vec4f(rho, vel, p);
-}
-
-fn toConservative(W: vec4f) -> vec4f {
-  let rho = W.x;
-  let vel = W.yz;
-  let rhoE = W.w / (uni.gamma - 1.0) + 0.5 * rho * dot(vel, vel);
-  return vec4f(rho, rho * vel, rhoE);
-}
-
-fn vanLeerLimiter(r: vec4f) -> vec4f {
-  let absR = abs(r);
-  return (r + absR) / (1.0 + absR);
-}
-
-fn minmod(a: f32, b: f32) -> f32 {
-  return 0.5 * (sign(a) + sign(b)) * min(abs(a), abs(b));
-}
-
-fn vanAlbadaLimiter(r: vec4f) -> vec4f {
-  let r2 = r * r;
-  return (r2 + r) / (r2 + 1.0);
-}
-
-override WG_X: u32;
-override WG_Y: u32;
-
-var<workgroup> localStates: array<vec4f, WG_X * (WG_Y + 3)>;
-
-@compute @workgroup_size(WG_X, WG_Y)
-fn main(
-  @builtin(global_invocation_id) gid: vec3u,
-  @builtin(local_invocation_id) lid: vec3u
-) {
-  let gammaMinus1 = (uni.gamma - 1.0);
-
-  let cellIdx = vec2i(gid.xy);
-  let boundary = textureLoad(gridBoundaries, gid.xy, 0).xy;
-
-  let epsilon = 1e-6;
-
-  // load current face
-  let vtx1 = textureLoad(gridPoints, gid.xy, 0).xy;
-  let vtx2 = textureLoad(gridPoints, vec2u(${vertical ? "(gid.x + 1) % u32(uni.simDomain.x), gid.y" : "gid.x, gid.y + 1"}), 0).xy;
-
-  // +Y/+X pointing normal
-  let tangent = normalize(${vertical ? "vtx1 - vtx2" : "vtx2 - vtx1"});
-  let normal = vec2f(-tangent.y, tangent.x);
-
-  // y = 0: cell above of object face
-  // y = (simDomain.y - 1): cell below outer boundary face
-  // state above the face relative to object, or outer boundary ghost(s)
-  let Q_R = loadState(cellIdx);
-  let Q_R2 = loadState(cellIdx + vec2i(${vertical ? "0, 1" : "1, 0"}));
-  // state below the face, or object boundary ghost
-  let Q_L = loadState(cellIdx - vec2i(${vertical ? "0, 1" : "1, 0"}));
-  let Q_L2 = loadState(cellIdx - vec2i(${vertical ? "0, 2" : "2, 0"})); // will be clamped to ghost state for object boundary
-
-  let Q_Lprimitive = toPrimitive(Q_L); // rho, u, v, p
-  let Q_L2primitive = toPrimitive(Q_L2);
-  let Q_Rprimitive = toPrimitive(Q_R);
-  let Q_R2primitive = toPrimitive(Q_R2);
-
-  // relative to current cell:
-  // y-2: Q_L2
-  // y-1: Q_L
-  // y+0: Q_R
-  // y+1: Q_R2
-  // let localIdx = (lid.y + 2) * WG_X + lid.x;
-
-  // let Q_Rprimitive = toPrimitive(loadState(cellIdx));
-  // localStates[localIdx] = Q_Rprimitive;
-
-  // if (lid.y == WG_Y - 1) {
-  //   localStates[localIdx + WG_X] = toPrimitive(loadState(cellIdx + vec2i(${vertical ? "0, 1" : "1, 0"}))); // Q_R2
-  // }
-  // // first 2 rows of workgroup each load 1 extra row for Q_L and Q_L2, with clamping for object boundary handled in loadState
-  // if (lid.y <= 1) {
-  //   // y=1 -> Q_L halo
-  //   // y=0 -> Q_L2 halo
-  //   localStates[localIdx - 2 * WG_X] = toPrimitive(loadState(cellIdx - vec2i(${vertical ? "0, 2" : "2, 0"})));
-  // }
-  
-  // workgroupBarrier();
-
-  // let Q_Lprimitive = localStates[localIdx - WG_X];
-  // let Q_L2primitive = localStates[localIdx - 2 * WG_X];
-  // let Q_R2primitive = localStates[localIdx + WG_X];
-
-  var Q_LMUSCLprimitive = Q_Lprimitive;
-  var Q_RMUSCLprimitive = Q_Rprimitive;
-  if (uni.muscl > 0) {
-    // MUSCL
-    let delta_L = Q_Lprimitive - Q_L2primitive;
-    let delta_Face = Q_Rprimitive - Q_Lprimitive;
-    let delta_R = Q_R2primitive - Q_Rprimitive;
-    let r_L = (delta_L * delta_Face + epsilon) / (delta_Face * delta_Face + epsilon);
-    let r_R = (delta_Face * delta_R + epsilon) / (delta_Face * delta_Face + epsilon); // / delta_R^2
-    Q_LMUSCLprimitive += 0.5 * vanAlbadaLimiter(r_L) * (delta_Face);
-    Q_RMUSCLprimitive -= 0.5 * vanAlbadaLimiter(r_R) * (delta_Face); // * delta_R
-  }
-
-  // interface states, with u = velocity normal to face
-  // left state
-  let rho_L = Q_LMUSCLprimitive.x;
-  let vel_L = Q_LMUSCLprimitive.yz;
-  let u_L = dot(vel_L, normal);
-
-  let p_L = Q_LMUSCLprimitive.w;
-  let h_L = p_L / (gammaMinus1 * rho_L) + 0.5 * dot(vel_L, vel_L) + p_L / rho_L;
-
-  // right state
-  let rho_R = Q_RMUSCLprimitive.x;
-  let vel_R = Q_RMUSCLprimitive.yz;
-  let u_R = dot(vel_R, normal);
-
-  let p_R = Q_RMUSCLprimitive.w;
-  let h_R = p_R / (gammaMinus1 * rho_R) + 0.5 * dot(vel_R, vel_R) + p_R / rho_R;
 `;
 
 // "A sequel to AUSM, Part II: AUSM+-up for all speeds", Liou 2006, sec. 3.3
 // https://www.sciencedirect.com/science/article/pii/S0021999105004274
-const AUSMupFluxShaderCode = (vertical) => /* wgsl */`
-${fluxInterfaceStateCode(vertical)}
-  let M_inf2 = dot(uni.inflowV, uni.inflowV) / (uni.gamma * uni.inPressure / rho_L);
+const AUSMupFluxShaderCode = fluxShaderCode(/* wgsl */`
+  let h_L = uni.gamma / gammaMinus1 * p_L / rho_L + 0.5 * dot(L.yz, L.yz);
+  let h_R = uni.gamma / gammaMinus1 * p_R / rho_R + 0.5 * dot(R.yz, R.yz);
+  let M_inf2 = dot(uni.inflowV, uni.inflowV) / (uni.gamma * uni.inPressure / uni.inRho);
   let sigma = 1.0;
 
   // more accurate
@@ -280,14 +236,13 @@ ${fluxInterfaceStateCode(vertical)}
   let aHat_R = aStar * aStar / max(-u_R, aStar);
   let a_interface = min(aHat_L, aHat_R); // eq 28
 
-  // let a_interface = (a_L + a_R) * 0.5;
   let M_L = u_L / a_interface; // eq 69
   let M_R = u_R / a_interface;
   let a_interface2 = a_interface * a_interface;
-  
+
   let Mbar2 = (u_L * u_L + u_R * u_R) / (a_interface2 * 2); // eq 70
-  let M_o2 = min(1, max(Mbar2, M_inf2)); // eq 71
-  let f_a = M_o2 * (2 - M_o2); // eq 72
+  let M_o = sqrt(clamp(max(Mbar2, M_inf2), 1e-6, 1.0)); // eq 71, floor avoids dividing by 0 when everything is at rest
+  let f_a = M_o * (2 - M_o); // eq 72
   let rho_interface = 0.5 * (rho_L + rho_R);
 
   let M_LR = vec2f(M_L, M_R);
@@ -298,60 +253,46 @@ ${fluxInterfaceStateCode(vertical)}
   let M2_plus  =  0.25 * M_plus_1  * M_plus_1;
   let M2_minus = -0.25 * M_minus_1 * M_minus_1;
 
-  // vectorized M4 splitting
+  // vectorized M4 splitting, eq 20 with beta = 1/8
   let M4_sub = vec2f(
-    M2_plus.x  * (1.0 + 2.0 * M2_minus.x),
-    M2_minus.y * (1.0 - 2.0 * M2_plus.y)
+    M2_plus.x  * (1.0 - 2.0 * M2_minus.x),
+    M2_minus.y * (1.0 + 2.0 * M2_plus.y)
   );
 
   // supersonic check for both sides independently
-  let is_super = step(vec2f(1.0), abs(M_LR)); 
+  let is_super = step(vec2f(1.0), abs(M_LR));
   let M4_super = vec2f(max(0.0, M_L), min(0.0, M_R));
   let M4_final = mix(M4_sub, M4_super, is_super);
 
-
   let M_interface = M4_final.x + M4_final.y - uni.K_p / f_a * max(1 - sigma * Mbar2, 0) * (p_R - p_L) / (rho_interface * a_interface2); // eq 73
 
-  let alpha4 = 0.75 * (-4 + 5 * f_a * f_a); // eq 76 * 4
-  
+  let alpha16 = 3.0 * (-4 + 5 * f_a * f_a); // eq 76 * 16
+
   // vectorized P5 splitting
   let P5_sub = vec2f(
-    M2_plus.x  * (( 2.0 - M_L) + alpha4 * M_L * M2_minus.x),
-    M2_minus.y * ((-2.0 - M_R) - alpha4 * M_R * M2_plus.y)
+    M2_plus.x  * (( 2.0 - M_L) - alpha16 * M_L * M2_minus.x),
+    M2_minus.y * ((-2.0 - M_R) + alpha16 * M_R * M2_plus.y)
   );
 
   let P5_super = vec2f(step(0.0, M_L), step(0.0, -M_R));
   let P5_final = mix(P5_sub, P5_super, is_super);
   let P_interface = dot(P5_final, vec2f(p_L, p_R)) - uni.K_u * P5_final.x * P5_final.y * (rho_L + rho_R) * f_a * a_interface * (u_R - u_L); // eq 75
-  
+
   let mdot = a_interface * M_interface * select(rho_R, rho_L, M_interface > 0); // eq 74
-
-  let phi_R = vec4f(1, vel_R, h_R); // eq 3
-  let phi_L = vec4f(1, vel_L, h_L);
-  let convectiveFlux = select(phi_R, phi_L, mdot > 0.0); // eq 6
-  let pressureFlux = vec4f(0.0, normal * P_interface, 0.0);
-
-  let totalFlux = convectiveFlux * mdot + pressureFlux;
-  textureStore(flux, gid.xy, totalFlux);
-}
-`;
-const AUSMup_verticalFluxShaderCode   = AUSMupFluxShaderCode(true);
-const AUSMup_horizontalFluxShaderCode = AUSMupFluxShaderCode(false);
+`);
 
 // Parameter-Free Simple Low-Dissipation AUSM-Family Scheme for All Speeds, Kitamura and Shima 2011
 // https://arc.aiaa.org/doi/pdf/10.2514/1.J050905
 // Towards shock-stable and accurate hypersonic heating computations: A new pressure flux for AUSM-family schemes, Kitamura and Shima 2013
 // https://www.sciencedirect.com/science/article/pii/S0021999113001769
-const SLAUFluxShaderCode = (vertical, version=2) => /* wgsl */`
-${fluxInterfaceStateCode(vertical)}
-
-  let a_L = sqrt(uni.gamma * max(p_L, 1e-10) / max(rho_L, 1e-10));
-  let a_R = sqrt(uni.gamma * max(p_R, 1e-10) / max(rho_R, 1e-10));
+const SLAUFluxCode = (version) => fluxShaderCode(/* wgsl */`
+  let a_L = sqrt(uni.gamma * p_L / max(rho_L, 1e-10));
+  let a_R = sqrt(uni.gamma * p_R / max(rho_R, 1e-10));
   let a_interface = (a_L + a_R) * 0.5;
   let M_L = u_L / a_interface;
   let M_R = u_R / a_interface;
-  
-  let Uarc_unclamped = sqrt(0.5 * (dot(vel_L, vel_L) + dot(vel_R, vel_R)));
+
+  let Uarc_unclamped = sqrt(0.5 * (dot(L.yz, L.yz) + dot(R.yz, R.yz)));
   let Marc = min(1.0, Uarc_unclamped / a_interface); // eq 2.3e
   let X = (1 - Marc) * (1 - Marc); // eq 2.3d
 
@@ -361,7 +302,7 @@ ${fluxInterfaceStateCode(vertical)}
   let M_LRplusminus1 = vec2f(M_L + 1.0, M_R - 1.0);
   let M_LR1sq = 0.5 * M_LRplusminus1 * M_LRplusminus1;
   let plusOrMinus = vec2f(1.0, -1.0);
-  let is_super = step(vec2f(1.0), abs(M_LR)); 
+  let is_super = step(vec2f(1.0), abs(M_LR));
 
   let f_p_plusminus = saturate(0.5 * mix(
     M_LR1sq * (2 - plusOrMinus * M_LR),
@@ -381,33 +322,34 @@ ${fluxInterfaceStateCode(vertical)}
   let g = saturate(-M_L) * saturate(M_R); // eq 2.3l
   let ubar_n_plus = mix(ubar_n, abs(u_L), g);
   let ubar_n_minus = mix(ubar_n, abs(u_R), g);
-  let mdot = 0.5 * ((rho_L * (u_L + ubar_n_plus) + rho_R * (u_R - ubar_n_minus)) * (1 - g) - X / a_interface * delta_p); // eq 2.3i
+  let mdot = 0.5 * (rho_L * (u_L + ubar_n_plus) + rho_R * (u_R - ubar_n_minus) - X / a_interface * delta_p); // eq 2.3i
+`);
+const SLAUFluxShaderCode = SLAUFluxCode(1);
+const SLAU2FluxShaderCode = SLAUFluxCode(2);
 
-  let phi_R = vec4f(1, vel_R, h_R);
-  let phi_L = vec4f(1, vel_L, h_L);
-  let convectiveFlux = select(phi_R, phi_L, mdot > 0.0);
-  let pressureFlux = vec4f(0.0, normal * P_interface, 0.0);
-
-  let totalFlux = convectiveFlux * mdot + pressureFlux;
-  textureStore(flux, gid.xy, totalFlux);
-}
-`;
-const SLAU_verticalFluxShaderCode   = SLAUFluxShaderCode(true, 1);
-const SLAU_horizontalFluxShaderCode = SLAUFluxShaderCode(false, 1);
-const SLAU2_verticalFluxShaderCode   = SLAUFluxShaderCode(true, 2);
-const SLAU2_horizontalFluxShaderCode = SLAUFluxShaderCode(false, 2);
-
-// compute residuals for each cell based on fluxes at faces, run for each cell inside domain
-// residual dQ/dt = -1/area * (F_right - F_left + G_up - G_down)
-const residualShaderCode = /* wgsl */`
+// compute residuals from fluxes and integrate in time using TVD RK3, run for each cell inside domain
+// L(Q) = dQ/dt = -1/area * (F_right - F_left + G_up - G_down)
+// every stage has the form Q_out = a * Qn + b * (Qk + dt * L(Qk))
+// Q1   =                  Qn + dt * L(Qn)
+// Q2   = 3/4 * Qn + 1/4 * (Q1 + dt * L(Q1))
+// Qn+1 = 1/3 * Qn + 2/3 * (Q2 + dt * L(Q2))
+// cells don't depend on each other here, so stateK and state can be overwritten in place
+const rk3Stages = [
+  "stateK[index] = Qn + dt * residual;",
+  "stateK[index] = 0.75 * Qn + 0.25 * (Qk + dt * residual);",
+  "state[index] = 1.0 / 3.0 * Qn + 2.0 / 3.0 * (Qk + dt * residual);",
+];
+const integrationShaderCode = (updateCode) => /* wgsl */`
 ${uni.uniformStruct}
+${cellIndexCode}
 
 @group(0) @binding(0) var<uniform> uni: Uniforms;
-@group(0) @binding(1) var xFlux: texture_2d<f32>; // rgba32float
-@group(0) @binding(2) var yFlux: texture_2d<f32>; // rgba32float
-@group(0) @binding(3) var residual: texture_storage_2d<rgba32float, write>; // rgba32float
-@group(0) @binding(4) var faceLengths: texture_2d<f32>; // rgba32float
-@group(0) @binding(5) var gridArea: texture_2d<f32>; // r32float
+@group(0) @binding(1) var<uniform> maxWaveSpeed: u32;
+@group(0) @binding(2) var gridArea: texture_2d<f32>; // r32float
+@group(0) @binding(3) var<storage, read> fluxX: array<vec4f>;
+@group(0) @binding(4) var<storage, read> fluxY: array<vec4f>;
+@group(0) @binding(5) var<storage, read_write> state: array<vec4f>;  // Qn
+@group(0) @binding(6) var<storage, read_write> stateK: array<vec4f>; // Q1, Q2
 
 override WG_X: u32;
 override WG_Y: u32;
@@ -416,121 +358,24 @@ override WG_Y: u32;
 fn main(
   @builtin(global_invocation_id) gid: vec3u
 ) {
-  if (gid.y >= u32(uni.simDomain.y)) { return; } // only update interior cells, skip ghost cells
-  let rightIdx = (gid.x + 1) % u32(uni.simDomain.x);
-  let xF_left = textureLoad(xFlux, gid.xy, 0);
-  let xF_right = textureLoad(xFlux, vec2u(rightIdx, gid.y), 0);
-  let yF_up = textureLoad(yFlux, gid.xy + vec2u(0, 1), 0);
-  let yF_down = textureLoad(yFlux, gid.xy, 0);
-
-  let faceLengths = textureLoad(faceLengths, gid.xy, 0);
-  let leftFace = faceLengths.x;
-  let rightFace = faceLengths.y;
-  let upFace = faceLengths.z;
-  let downFace = faceLengths.w;
-
+  if (any(gid.xy >= vec2u(uni.simDomain))) { return; } // only update interior cells
+  let dt = min(uni.maxdt, uni.cflFactor / bitcast<f32>(maxWaveSpeed));
   let area = textureLoad(gridArea, gid.xy, 0).x;
+  let faceIndex = gid.x + gid.y * STRIDE;
+  // fluxes are already multiplied by face length
+  let residual = -(fluxX[faceIndex + 1] - fluxX[faceIndex] + fluxY[faceIndex + STRIDE] - fluxY[faceIndex]) / area;
 
-  let dQdt = -(xF_right * rightFace - xF_left * leftFace + yF_up * upFace - yF_down * downFace) / area;
-  textureStore(residual, gid.xy, dQdt);
-}
-`;
-
-// TVD RK3 for time integration, run for each cell inside domain
-// part 1: Q1 = Qn + dt * L(Qn)
-const integrationStage1ShaderCode = /* wgsl */`
-${uni.uniformStruct}
-
-@group(0) @binding(0) var<uniform> uni: Uniforms;
-@group(0) @binding(1) var residual: texture_2d<f32>;  // rgba32float
-@group(0) @binding(2) var stateIn: texture_2d<f32>; // rgba32float
-@group(0) @binding(3) var stateOut: texture_storage_2d<rgba32float, write>; // rgba32float
-@group(0) @binding(4) var<uniform> maxWaveSpeed: u32;
-
-override WG_X: u32;
-override WG_Y: u32;
-
-@compute @workgroup_size(WG_X, WG_Y)
-fn main(
-  @builtin(global_invocation_id) gid: vec3u
-) {
-  let dt = min(uni.maxdt, uni.cflFactor / bitcast<f32>(maxWaveSpeed));
-  if (gid.y >= u32(uni.simDomain.y)) { return; } // only update interior cells, skip ghost cells
-  let cellIdx = gid.xy + vec2u(0, 1); // shift up by 1 to account for ghost cells
-  let res = textureLoad(residual, gid.xy, 0);
-  let Q = textureLoad(stateIn, cellIdx, 0);
-
-  let newQ = Q + dt * res;
-  textureStore(stateOut, cellIdx, newQ);
-}
-`;
-
-// TVD RK3 part 2
-// Q2 = 3/4 Qn + 1/4 Q1 + 1/4 dt * L(Q1)
-const integrationStage2ShaderCode = /* wgsl */`
-${uni.uniformStruct}
-
-@group(0) @binding(0) var<uniform> uni: Uniforms;
-@group(0) @binding(1) var residual: texture_2d<f32>;  // rgba32float
-@group(0) @binding(2) var stateIn: texture_2d<f32>; // rgba32float
-@group(0) @binding(3) var stateIn1: texture_2d<f32>; // rgba32float
-@group(0) @binding(4) var stateOut: texture_storage_2d<rgba32float, write>; // rgba32float
-@group(0) @binding(5) var<uniform> maxWaveSpeed: u32;
-
-override WG_X: u32;
-override WG_Y: u32;
-
-@compute @workgroup_size(WG_X, WG_Y)
-fn main(
-  @builtin(global_invocation_id) gid: vec3u
-) {
-  let dt = min(uni.maxdt, uni.cflFactor / bitcast<f32>(maxWaveSpeed));
-  if (gid.y >= u32(uni.simDomain.y)) { return; } // only update interior cells, skip ghost cells
-  let cellIdx = gid.xy + vec2u(0, 1); // shift up by 1 to account for ghost cells
-  let res = textureLoad(residual, gid.xy, 0);
-  let Q = textureLoad(stateIn, cellIdx, 0);
-  let Q1 = textureLoad(stateIn1, cellIdx, 0);
-
-  let newQ = 0.75 * Q + 0.25 * (Q1 + dt * res);
-  textureStore(stateOut, cellIdx, newQ);
-}
-`;
-
-// TVD RK3 part 3
-// Q^(n+1) = 1/3 Qn + 2/3 Q2 + 2/3 dt * L(Q2)
-const integrationStage3ShaderCode = /* wgsl */`
-${uni.uniformStruct}
-
-@group(0) @binding(0) var<uniform> uni: Uniforms;
-@group(0) @binding(1) var residual: texture_2d<f32>;  // rgba32float
-@group(0) @binding(2) var stateIn: texture_2d<f32>; // rgba32float
-@group(0) @binding(3) var stateIn2: texture_2d<f32>; // rgba32float
-@group(0) @binding(4) var stateOut: texture_storage_2d<rgba32float, write>; // rgba32float
-@group(0) @binding(5) var<uniform> maxWaveSpeed: u32;
-
-override WG_X: u32;
-override WG_Y: u32;
-
-@compute @workgroup_size(WG_X, WG_Y)
-fn main(
-  @builtin(global_invocation_id) gid: vec3u
-) {
-  let dt = min(uni.maxdt, uni.cflFactor / bitcast<f32>(maxWaveSpeed));
-  if (gid.y >= u32(uni.simDomain.y)) { return; } // only update interior cells, skip ghost cells
-  let cellIdx = gid.xy + vec2u(0, 1); // shift up by 1 to account for ghost cells
-  let res = textureLoad(residual, gid.xy, 0);
-  let Q = textureLoad(stateIn, cellIdx, 0);
-  let Q2 = textureLoad(stateIn2, cellIdx, 0);
-
-  let newQ = (Q + 2.0 * (Q2 + dt * res)) / 3.0;
-  textureStore(stateOut, cellIdx, newQ);
+  let index = cellIndex(vec2i(gid.xy));
+  let Qn = state[index];
+  let Qk = stateK[index];
+  ${updateCode}
 }
 `;
 
 // find minimum CFL value across grid for stable time step
 // Full reduction in 1 dispatch
 // https://developer.download.nvidia.com/assets/cuda/files/reduction.pdf
-// need to clear each frame: device.queue.writeBuffer(cflOutBuffer, 0, new Uint32Array([0]));
+// maxWaveSpeed must be cleared before the pass, workgroups run in no particular order so it can't be done in here
 // read as let dt = uni.cflFactor / bitcast<f32>(maxWaveSpeed);
 const cflReductionShaderCode = /* wgsl */`
 ${uni.uniformStruct}
@@ -549,12 +394,8 @@ var<workgroup> wgShared: array<f32, blockSize>;
 fn main(
   @builtin(global_invocation_id) gid: vec3u,
   @builtin(local_invocation_id) lid: vec3u,
-  // @builtin(workgroup_id) wid: vec3u,
   @builtin(num_workgroups) nwg: vec3u
 ) {
-  if (all(gid == vec3u(0))) {
-    atomicStore(&maxWaveSpeed, 0u); // reset max wave speed for this frame, will be updated by reduction
-  }
   let lidx = lid.x;
   var i = gid.x;
   var acc = 0.0;
@@ -581,18 +422,21 @@ fn main(
 }
 `;
 
-// visualization shader, run for each cell, read state and other variables to calculate color based on display mode
+// visualization shader, run for each cell and the first layer of ghost cells, which are needed for interpolating across connected edges
+// read state and other variables to calculate color based on display mode
 // also calculates wave speeds for CFL condition and stores in buffer for reduction
 // run once per frame after state update
 const visualizationShaderCode = /* wgsl */`
 ${uni.uniformStruct}
+${cellIndexCode}
 
 @group(0) @binding(0) var<uniform> uni: Uniforms;
-@group(0) @binding(1) var state: texture_2d<f32>;   // rgba32float
-@group(0) @binding(2) var faceLengths: texture_2d<f32>;   // rgba32float
-@group(0) @binding(3) var area: texture_2d<f32>;   // r32float
+@group(0) @binding(1) var<storage, read> state: array<vec4f>;
+@group(0) @binding(2) var faceNormals: texture_2d<f32>; // rgba32float
+@group(0) @binding(3) var gridArea: texture_2d<f32>;   // r32float
 @group(0) @binding(4) var vis: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(5) var<storage, read_write> waveSpeeds: array<f32>;
+@group(0) @binding(6) var gridPoints: texture_2d<f32>; // rg32float
 
 override WG_X: u32;
 override WG_Y: u32;
@@ -612,23 +456,31 @@ fn colorMapBRYW(value: f32) -> vec4f {
 fn main(
   @builtin(global_invocation_id) gid: vec3u
 ) {
-  if (any(gid.xy >= vec2u(uni.simDomain))) { return; }
+  let simDomain = vec2i(uni.simDomain);
+  let cell = vec2i(gid.xy) - GHOST;
+  if (any(cell < vec2i(-1)) || any(cell > simDomain)) { return; }
+  let isInterior = all(cell >= vec2i(0)) && all(cell < simDomain);
+  let index = cellIndex(cell);
 
-  let state0 = textureLoad(state, gid.xy + vec2u(0, 1), 0); // shift up by 1 to account for ghost cells
+  let state0 = state[index];
   let rho = state0.x;
   let inVelMag = length(uni.inflowV);
   let velocity = state0.yz / rho;
-  let pressure = (state0.w - 0.5 * rho * dot(velocity, velocity)) * (uni.gamma - 1.0);
+  let pressure = max(1e-7, (state0.w - 0.5 * rho * dot(velocity, velocity)) * (uni.gamma - 1.0)); // same floor as fluxes, avoids NaN dt
   let temperature = pressure / rho;
   let inTemp = uni.inPressure / uni.inRho;
   let a = sqrt(uni.gamma * temperature);
   let speed = length(velocity);
 
-  // calculate wave speed for CFL condition, store in buffer for reduction
-  let faceLengths = textureLoad(faceLengths, gid.xy, 0);
-  let area = textureLoad(area, gid.xy, 0).x;
-  waveSpeeds[gid.x + gid.y * u32(uni.simDomain.x)] = (speed + a) * dot(faceLengths, vec4f(1.0)) / (2.0 * area);
-
+  if (isInterior) {
+    // calculate wave speed for CFL condition, store in buffer for reduction
+    let normals = textureLoad(faceNormals, cell, 0);
+    let normalsRight = textureLoad(faceNormals, cell + vec2i(1, 0), 0);
+    let normalsUp = textureLoad(faceNormals, cell + vec2i(0, 1), 0);
+    let perimeter = length(normals.xy) + length(normals.zw) + length(normalsRight.xy) + length(normalsUp.zw);
+    let area = textureLoad(gridArea, cell, 0).x;
+    waveSpeeds[u32(cell.x + cell.y * simDomain.x)] = (speed + a) * perimeter / (2.0 * area);
+  }
 
   var color: vec4f;
 
@@ -636,26 +488,33 @@ fn main(
     // schlieren and vorticity
 
     // gradient of density for numerical schlieren
-    let leftIdx = (gid.x + u32(uni.simDomain.x) - 1) % u32(uni.simDomain.x);
-    let rightIdx = (gid.x + 1) % u32(uni.simDomain.x);
-
-    let stateLeft = textureLoad(state, vec2u(leftIdx, gid.y + 1), 0);
-    let stateRight = textureLoad(state, vec2u(rightIdx, gid.y + 1), 0);
-    let stateDown = textureLoad(state, vec2u(gid.x, max(gid.y, 1)), 0);
-    let stateUp = textureLoad(state, vec2u(gid.x, min(gid.y + 2, u32(uni.simDomain.y) - 1)), 0);
+    let stateLeft = state[index - 1];
+    let stateRight = state[index + 1];
+    let stateDown = state[index - STRIDE];
+    let stateUp = state[index + STRIDE];
 
     if (uni.simDisplayMode == 0) {
       // numerical schlieren
-      let gradX = (stateRight.x - stateLeft.x); // / (distances.x + distances.y);
-      let gradY = (stateUp.x - stateDown.x); // / (distances.z + distances.w);
+      let gradX = (stateRight.x - stateLeft.x);
+      let gradY = (stateUp.x - stateDown.x);
       let gradMag = length(vec2f(gradX, gradY));
       color = vec4f(exp(-gradMag * 2.0));
     } else {
       // vorticity
-      let vorticity = (stateRight.z / stateRight.x - stateLeft.z / stateLeft.x) - (stateUp.y / stateUp.x - stateDown.y / stateDown.x); // dv/dx - du/dy, central difference with ghost cells
+      // central differences along the grid directions (xi around object, eta outward), then transformed to x and y
+      let vel_xi  = stateRight.yz / stateRight.x - stateLeft.yz / stateLeft.x;
+      let vel_eta = stateUp.yz / stateUp.x - stateDown.yz / stateDown.x;
+      let vtx = clamp(cell, vec2i(0), simDomain - 1);
+      let vtx00 = textureLoad(gridPoints, vtx, 0).xy;
+      let vtx10 = textureLoad(gridPoints, vtx + vec2i(1, 0), 0).xy;
+      let vtx01 = textureLoad(gridPoints, vtx + vec2i(0, 1), 0).xy;
+      let vtx11 = textureLoad(gridPoints, vtx + vec2i(1, 1), 0).xy;
+      let xy_xi  = 0.5 * (vtx10 + vtx11 - vtx00 - vtx01);
+      let xy_eta = 0.5 * (vtx01 + vtx11 - vtx00 - vtx10);
+      let jac = xy_xi.x * xy_eta.y - xy_xi.y * xy_eta.x;
+      // dv/dx - du/dy, multiplied by sqrt(area) to keep the velocity change per cell scale used for coloring
+      let vorticity = (dot(vel_xi, xy_eta) - dot(vel_eta, xy_xi)) * sign(jac) / sqrt(abs(jac));
       color = vec4f(colorMapBRYW(vorticity * 0.5 + 0.5));
-      // let divergence = (stateRight.y / stateRight.x - stateLeft.y / stateLeft.x) + (stateUp.z / stateUp.x - stateDown.z / stateDown.x); // du/dx + dv/dy
-      // color = vec4f(colorMapBRYW(divergence * 0.5 + 0.5));
     }
     textureStore(vis, gid.xy, color);
     return;

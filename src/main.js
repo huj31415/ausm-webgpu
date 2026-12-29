@@ -1,6 +1,7 @@
 
 let adapter, device;
 let gpuInfo = false;
+let rafId, perfIntId;
 
 async function main() {
 
@@ -8,25 +9,15 @@ async function main() {
 
   adapter = await navigator.gpu?.requestAdapter();
 
+  if (!adapter) {
+    alert("Browser does not support WebGPU");
+    document.body.textContent = "WebGPU is not supported in this browser.";
+    return;
+  }
+
   const maxComputeInvocationsPerWorkgroup = adapter.limits.maxComputeInvocationsPerWorkgroup;
   const maxBufferSize = adapter.limits.maxBufferSize;
   const maxStorageBufferBindingSize = adapter.limits.maxStorageBufferBindingSize;
-  const f32filterable = adapter.features.has("float32-filterable");
-  // const shaderf16 = adapter.features.has("shader-f16");
-  // const subgroups = adapter.features.has("subgroups");
-
-//   const floatPrecision = shaderf16 ? 16 : 32;
-//   const f16header = shaderf16 ? `
-// enable f16;
-// // alias vec4h = vec4<f${floatPrecision}>;
-// // alias vec3h = vec3<f${floatPrecision}>;
-// // alias vec2h = vec2<f${floatPrecision}>;
-// ` : "";
-
-  const textureTier1 = adapter.features.has("texture-formats-tier1");
-  if (!textureTier1 && !gpuInfo) alert("texture-formats-tier1 feature required");
-  // const textureTier2 = adapter.features.has("texture-formats-tier2");
-  // if (!textureTier2 && !gpuInfo) alert("texture-formats-tier2 unsupported, may reduce performance");
 
   // compute workgroup size 32^2 = 1024 threads if maxComputeInvocationsPerWorkgroup >= 1024, otherwise 16^2 = 256 threads
   // const largeWg = maxComputeInvocationsPerWorkgroup >= 1024;
@@ -39,25 +30,15 @@ async function main() {
 workgroup: [${wg_x}, ${wg_y}]
 maxBufferSize: ${maxBufferSize}
 maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
-f32filterable: ${f32filterable}
-texture-formats-tier1: ${textureTier1}
 </pre>
     `);
-    // <span ${!textureTier2 ? "class='warn'" : ""}>texture-formats-tier2: ${textureTier2}</span>
-    // shader-f16: ${shaderf16}
-    // subgroups: ${subgroups}
     gpuInfo = true;
   }
 
 
-  device = await adapter?.requestDevice({
+  device = await adapter.requestDevice({
     requiredFeatures: [
       ...(adapter.features.has("timestamp-query") ? ["timestamp-query"] : []),
-      ...(f32filterable ? ["float32-filterable"] : []),
-      ...(textureTier1 ? ["texture-formats-tier1"] : []),
-      // ...(textureTier2 ? ["texture-formats-tier2"] : []),
-      // ...(shaderf16 ? ["shader-f16"] : []),
-      // ...(subgroups ? ["subgroups"] : []),
     ],
     requiredLimits: {
       maxComputeInvocationsPerWorkgroup: maxComputeInvocationsPerWorkgroup,
@@ -84,12 +65,6 @@ texture-formats-tier1: ${textureTier1}
     }
   });
 
-  // }
-  if (!device) {
-    alert("Browser does not support WebGPU");
-    document.body.textContent = "WebGPU is not supported in this browser.";
-    return;
-  }
   const context = canvas.getContext("webgpu");
   const swapChainFormat = navigator.gpu.getPreferredCanvasFormat();
   context.configure({
@@ -99,7 +74,7 @@ texture-formats-tier1: ${textureTier1}
 
   const colorbarCtx = colorbar.getContext("2d");
 
-  const new2dTexture = (name, size = simulationDomain, format = `r${floatPrecision}float`, copy = false, storage = true) => device.createTexture({
+  const new2dTexture = (name, size, format, copy = false, storage = true) => device.createTexture({
     size: size,
     dimension: "2d",
     format: format,
@@ -109,20 +84,27 @@ texture-formats-tier1: ${textureTier1}
 
   storage.gridPoints0 = new2dTexture("gridPoints0", gridVertexCount, `rg32float`, true);
   storage.gridPoints1 = new2dTexture("gridPoints1", gridVertexCount, `rg32float`, true);
-  storage.gridBoundaries = new2dTexture("gridBoundaries", gridVertexCount, `rg16sint`, true);
   storage.gridArea = new2dTexture("gridArea", simulationDomain, `r32float`);
-  storage.faceLengths = new2dTexture("faceLengths", simulationDomain, `rgba32float`);
-  storage.cellDistances = new2dTexture("cellDistances", simulationDomain, `rgba32float`);
+  storage.faceNormals = new2dTexture("faceNormals", gridVertexCount, `rgba32float`);
+  storage.vis = new2dTexture("visualization", totalCellCount, `rgba8unorm`);
 
-  storage.state0 = new2dTexture("state0", totalCellCount, `rgba32float`, true);
-  storage.state1 = new2dTexture("state1", totalCellCount, `rgba32float`, true);
-  storage.state2 = new2dTexture("state2", totalCellCount, `rgba32float`, true);
+  const newStorageBuffer = (name, size, usage = 0) => device.createBuffer({
+    size: size,
+    usage: GPUBufferUsage.STORAGE | usage,
+    label: `${name} buffer`
+  });
 
-  storage.fluxX = new2dTexture("fluxX", xFluxTexSize, `rgba32float`);
-  storage.fluxY = new2dTexture("fluxY", yFluxTexSize, `rgba32float`);
-  storage.residual = new2dTexture("residual", simulationDomain, `rgba32float`);
-  
-  storage.vis = new2dTexture("visualization", simulationDomain, `rgba8unorm`);
+  // vec4f per cell including ghost cells, state is Qn and stateK holds the intermediate RK stages
+  const cellBufferSize = totalCellCount[0] * totalCellCount[1] * 16;
+  storage.state = newStorageBuffer("state", cellBufferSize, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+  storage.stateK = newStorageBuffer("stateK", cellBufferSize);
+  storage.fluxX = newStorageBuffer("fluxX", cellBufferSize);
+  storage.fluxY = newStorageBuffer("fluxY", cellBufferSize);
+  storage.ghostCells = newStorageBuffer("ghostCells", ghostCellData.byteLength, GPUBufferUsage.COPY_DST);
+
+  storage.validationRows = newStorageBuffer("validationRows", simulationDomain[1] * 16);
+  storage.validationMetrics = newStorageBuffer("validationMetrics", 32, GPUBufferUsage.COPY_SRC);
+
   storage.waveSpeeds = device.createBuffer({
     size: simulationDomain[0] * simulationDomain[1] * 4,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -130,10 +112,9 @@ texture-formats-tier1: ${textureTier1}
   });
   storage.maxWaveSpeed = device.createBuffer({
     size: 4,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.UNIFORM, // | GPUBufferUsage.COPY_DST
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, // COPY_DST needed for clearBuffer
     label: "maxWaveSpeed buffer"
   });
-  // device.queue.writeBuffer(storage.maxWaveSpeed, 0, new Float32Array([23000]));
 
   storage.forceValues = device.createBuffer({
     size: simulationDomain[0] * 4 * 2, // vec2f per boundary segment
@@ -150,19 +131,6 @@ texture-formats-tier1: ${textureTier1}
     usage: GPUBufferUsage.STORAGE,
     label: "forceVector buffer"
   });
-  // // test data for graph
-  // let forceValues = new Float32Array(graphPoints * 2);
-  // for (let i = 0; i < graphPoints; i++) {
-  //   forceValues[i * 2] = Math.random();
-  //   forceValues[i * 2 + 1] = Math.random();
-  // }
-  // device.queue.writeBuffer(storage.forceRingBuffer, 0, forceValues);
-
-  // const stagingBuffer = device.createBuffer({
-  //   size: 4,
-  //   usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  // });
-
   const textureViews = Object.fromEntries(
     Object.entries(storage).filter(([key, value]) => value instanceof GPUTexture).map(([key, texture]) => [key, texture.createView()])
   );
@@ -170,18 +138,15 @@ texture-formats-tier1: ${textureTier1}
   const uniformBuffer = uni.createBuffer(device);
   const graphUniformBuffer = graphUni.createBuffer(device);
 
-  const newComputePipeline = (shaderCode, name, layout = "auto") =>
+  const newComputePipeline = (shaderCode, name, layout = "auto", constants = { WG_X: wg_x, WG_Y: wg_y }) =>
     device.createComputePipeline({
       layout: layout,
       compute: {
         module: device.createShaderModule({
-          code: shaderCode, // f16header +
+          code: shaderCode,
           label: `${name} compute module`
         }),
-        constants: {
-          WG_X: wg_x,
-          WG_Y: wg_y
-        },
+        constants: constants,
         entryPoint: 'main'
       },
       label: `${name} compute pipeline`
@@ -194,7 +159,6 @@ texture-formats-tier1: ${textureTier1}
       { binding: 0, resource: { buffer: uniformBuffer } },
       { binding: 1, resource: textureViews.gridPoints0 },
       { binding: 2, resource: textureViews.gridPoints1 },
-      { binding: 3, resource: textureViews.gridBoundaries },
     ],
     label: "grid interpolation compute bind group"
   });
@@ -206,7 +170,6 @@ texture-formats-tier1: ${textureTier1}
       { binding: 0, resource: { buffer: uniformBuffer } },
       { binding: 1, resource: texInView },
       { binding: 2, resource: texOutView },
-      { binding: 3, resource: textureViews.gridBoundaries },
     ],
     label: "grid elliptic poisson compute bind group"
   });
@@ -216,203 +179,92 @@ texture-formats-tier1: ${textureTier1}
   ];
 
   const gridFinalizeComputePipeline = newComputePipeline(gridFinalizeShaderCode, "grid finalize");
-  const gridFinalizeBindGroup = (pointTexView) => device.createBindGroup({
+  const gridFinalizeBindGroup = device.createBindGroup({
     layout: gridFinalizeComputePipeline.getBindGroupLayout(0),
     entries: [
       { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: pointTexView },
-      { binding: 2, resource: textureViews.gridBoundaries },
-      { binding: 3, resource: textureViews.gridArea },
-      { binding: 4, resource: textureViews.faceLengths },
-      { binding: 5, resource: textureViews.cellDistances },
+      { binding: 1, resource: textureViews.gridPoints0 },
+      { binding: 2, resource: textureViews.gridArea },
+      { binding: 3, resource: textureViews.faceNormals },
     ],
     label: "grid finalize compute bind group"
   });
-  const gridFinalizeBindGroups = [
-    gridFinalizeBindGroup(textureViews.gridPoints1),
-    gridFinalizeBindGroup(textureViews.gridPoints0),
-  ];
+
   const prepareStateComputePipeline = newComputePipeline(prepareStateShaderCode, "prepare state");
   const prepareStateBindGroup = device.createBindGroup({
     layout: prepareStateComputePipeline.getBindGroupLayout(0),
     entries: [
       { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: textureViews.state0 },
+      { binding: 1, resource: { buffer: storage.state } },
     ],
     label: "prepare state compute bind group"
   });
 
-  const boundaryComputePipeline = newComputePipeline(boundaryShaderCode, "boundary condition");
-  const boundaryBindGroup = (stateInView, stateOutView) => device.createBindGroup({
-    layout: boundaryComputePipeline.getBindGroupLayout(0),
+  const ghostCellComputePipeline = newComputePipeline(ghostCellShaderCode, "ghost cell", "auto", {});
+  const ghostCellBindGroup = (stateBuffer) => device.createBindGroup({
+    layout: ghostCellComputePipeline.getBindGroupLayout(0),
     entries: [
       { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: textureViews.gridPoints0 },
-      { binding: 2, resource: textureViews.gridBoundaries },
-      { binding: 3, resource: stateInView },
-      { binding: 4, resource: stateOutView },
+      { binding: 1, resource: { buffer: storage.ghostCells } },
+      { binding: 2, resource: textureViews.faceNormals },
+      { binding: 3, resource: { buffer: stateBuffer } },
     ],
-    label: "boundary compute bind group"
+    label: "ghost cell compute bind group"
   });
-  const boundaryBindGroups = [
-    boundaryBindGroup(textureViews.state2, textureViews.state0),
-    boundaryBindGroup(textureViews.state1, textureViews.state2),
-    boundaryBindGroup(textureViews.state2, textureViews.state1),
-  ];
 
+  // shared by all solvers so that they can use the same bind groups
   const fluxBindGroupLayout = device.createBindGroupLayout({
     entries: [
-      { // uniform
-        binding: 0,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: {
-          type: "uniform",
-          hasDynamicOffset: false,
-        },
-      },
-      { // grid points
-        binding: 1,
-        visibility: GPUShaderStage.COMPUTE,
-        texture: {
-          sampleType: "float",
-          viewDimension: "2d",
-          multisampled: false,
-        },
-      },
-      { // grid boundaries
-        binding: 2,
-        visibility: GPUShaderStage.COMPUTE,
-        texture: {
-          sampleType: "sint",
-          viewDimension: "2d",
-          multisampled: false,
-        },
-      },
-      { // state
-        binding: 3,
-        visibility: GPUShaderStage.COMPUTE,
-        texture: {
-          sampleType: "float",
-          viewDimension: "2d",
-          multisampled: false,
-        },
-      },
-      { // flux output
-        binding: 4,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: {
-          access: "write-only",
-          viewDimension: "2d",
-          format: "rgba32float",
-        },
-      },
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } }, // face normals
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }, // state
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }, // flux x
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }, // flux y
     ],
   });
   const fluxPipelineLayout = device.createPipelineLayout({
     bindGroupLayouts: [ fluxBindGroupLayout ],
   });
   const fluxPipelines = Object.freeze({
-    "SLAU2": [
-      newComputePipeline(SLAU2_verticalFluxShaderCode, "SLAU2 vertical flux", fluxPipelineLayout),
-      newComputePipeline(SLAU2_horizontalFluxShaderCode, "SLAU2 horizontal flux", fluxPipelineLayout)
-    ],
-    "SLAU": [
-      newComputePipeline(SLAU_verticalFluxShaderCode, "SLAU vertical flux", fluxPipelineLayout),
-      newComputePipeline(SLAU_horizontalFluxShaderCode, "SLAU horizontal flux", fluxPipelineLayout)
-    ],
-    "AUSM+-up": [
-      newComputePipeline(AUSMup_verticalFluxShaderCode, "AUSM+-up vertical flux", fluxPipelineLayout),
-      newComputePipeline(AUSMup_horizontalFluxShaderCode, "AUSM+-up horizontal flux", fluxPipelineLayout)
-    ],
+    "SLAU2": newComputePipeline(SLAU2FluxShaderCode, "SLAU2 flux", fluxPipelineLayout),
+    "SLAU": newComputePipeline(SLAUFluxShaderCode, "SLAU flux", fluxPipelineLayout),
+    "AUSM+-up": newComputePipeline(AUSMupFluxShaderCode, "AUSM+-up flux", fluxPipelineLayout),
   });
-  let [verticalFluxComputePipeline, horizontalFluxComputePipeline] = fluxPipelines.SLAU2;
-  const verticalFluxBindGroup = (stateView) => device.createBindGroup({
+  let fluxComputePipeline = fluxPipelines[gui.io.solver.value];
+  const fluxBindGroup = (stateBuffer) => device.createBindGroup({
     layout: fluxBindGroupLayout,
     entries: [
       { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: textureViews.gridPoints0 },
-      { binding: 2, resource: textureViews.gridBoundaries },
-      { binding: 3, resource: stateView },
-      { binding: 4, resource: textureViews.fluxY },
+      { binding: 1, resource: textureViews.faceNormals },
+      { binding: 2, resource: { buffer: stateBuffer } },
+      { binding: 3, resource: { buffer: storage.fluxX } },
+      { binding: 4, resource: { buffer: storage.fluxY } },
     ],
-    label: "vertical flux compute bind group"
-  });
-  const verticalFluxBindGroups = [
-    verticalFluxBindGroup(textureViews.state0),
-    verticalFluxBindGroup(textureViews.state2),
-    verticalFluxBindGroup(textureViews.state1),
-  ];
-
-  const horizontalFluxBindGroup = (stateView) => device.createBindGroup({
-    layout: fluxBindGroupLayout,
-    entries: [
-      { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: textureViews.gridPoints0 },
-      { binding: 2, resource: textureViews.gridBoundaries },
-      { binding: 3, resource: stateView },
-      { binding: 4, resource: textureViews.fluxX },
-    ],
-    label: "horizontal flux compute bind group"
-  });
-  const horizontalFluxBindGroups = [
-    horizontalFluxBindGroup(textureViews.state0),
-    horizontalFluxBindGroup(textureViews.state2),
-    horizontalFluxBindGroup(textureViews.state1),
-  ];
-
-  const residualComputePipeline = newComputePipeline(residualShaderCode, "residual compute");
-  const residualBindGroup = device.createBindGroup({
-    layout: residualComputePipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: textureViews.fluxX },
-      { binding: 2, resource: textureViews.fluxY },
-      { binding: 3, resource: textureViews.residual },
-      { binding: 4, resource: textureViews.faceLengths },
-      { binding: 5, resource: textureViews.gridArea },
-    ],
-    label: "residual compute bind group"
+    label: "flux compute bind group"
   });
 
-  const integrationStage1ComputePipeline = newComputePipeline(integrationStage1ShaderCode, "integration stage 1");
-  const integrationStage1BindGroup = device.createBindGroup({
-    layout: integrationStage1ComputePipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: textureViews.residual },
-      { binding: 2, resource: textureViews.state0 },
-      { binding: 3, resource: textureViews.state1 },
-      { binding: 4, resource: { buffer: storage.maxWaveSpeed } },
-    ],
-    label: "integration stage 1 compute bind group"
-  });
-
-  const integrationStage2ComputePipeline = newComputePipeline(integrationStage2ShaderCode, "integration stage 2");
-  const integrationStage2BindGroup = device.createBindGroup({
-    layout: integrationStage2ComputePipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: textureViews.residual },
-      { binding: 2, resource: textureViews.state0 },
-      { binding: 3, resource: textureViews.state1 },
-      { binding: 4, resource: textureViews.state2 },
-      { binding: 5, resource: { buffer: storage.maxWaveSpeed } },
-    ],
-    label: "integration stage 2 compute bind group"
-  });
-
-  const integrationStage3ComputePipeline = newComputePipeline(integrationStage3ShaderCode, "integration stage 3");
-  const integrationStage3BindGroup = device.createBindGroup({
-    layout: integrationStage3ComputePipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: textureViews.residual },
-      { binding: 2, resource: textureViews.state0 },
-      { binding: 3, resource: textureViews.state1 },
-      { binding: 4, resource: textureViews.state2 },
-      { binding: 5, resource: { buffer: storage.maxWaveSpeed } },
-    ],
-    label: "integration stage 3 compute bind group"
+  // TVD RK3 stages: fill in ghost cells -> compute fluxes -> integrate, all in place
+  // Qn -> Q1, Q1 -> Q2, Q2 -> Qn+1
+  const rkStages = [storage.state, storage.stateK, storage.stateK].map((stateBuffer, i) => {
+    const integrationPipeline = newComputePipeline(integrationShaderCode(rk3Stages[i]), `integration stage ${i + 1}`);
+    return {
+      ghostCellBindGroup: ghostCellBindGroup(stateBuffer),
+      fluxBindGroup: fluxBindGroup(stateBuffer),
+      integrationPipeline,
+      integrationBindGroup: device.createBindGroup({
+        layout: integrationPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: uniformBuffer } },
+          { binding: 1, resource: { buffer: storage.maxWaveSpeed } },
+          { binding: 2, resource: textureViews.gridArea },
+          { binding: 3, resource: { buffer: storage.fluxX } },
+          { binding: 4, resource: { buffer: storage.fluxY } },
+          { binding: 5, resource: { buffer: storage.state } },
+          { binding: 6, resource: { buffer: storage.stateK } },
+        ],
+        label: `integration stage ${i + 1} compute bind group`
+      }),
+    };
   });
 
   const visualizationComputePipeline = newComputePipeline(visualizationShaderCode, "visualization");
@@ -420,11 +272,12 @@ texture-formats-tier1: ${textureTier1}
     layout: visualizationComputePipeline.getBindGroupLayout(0),
     entries: [
       { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: textureViews.state2 },
-      { binding: 2, resource: textureViews.faceLengths },
+      { binding: 1, resource: { buffer: storage.state } },
+      { binding: 2, resource: textureViews.faceNormals },
       { binding: 3, resource: textureViews.gridArea },
       { binding: 4, resource: textureViews.vis },
       { binding: 5, resource: { buffer: storage.waveSpeeds } },
+      { binding: 6, resource: textureViews.gridPoints0 },
     ],
     label: "visualization compute bind group"
   });
@@ -440,17 +293,10 @@ texture-formats-tier1: ${textureTier1}
     label: "CFL reduction compute bind group"
   });
 
-  const filter = f32filterable ? "linear" : "nearest";
-  const f32sampler = device.createSampler({
-    magFilter: filter,
-    minFilter: filter,
-    addressModeU: "repeat",
-    addressModeV: "clamp-to-edge",
-  });
   const gridSampler = device.createSampler({
     magFilter: "linear",//"nearest",
     minFilter: "linear",//"nearest",
-    addressModeU: "repeat",
+    addressModeU: "clamp-to-edge",
     addressModeV: "clamp-to-edge",
   })
 
@@ -474,7 +320,7 @@ texture-formats-tier1: ${textureTier1}
         binding: 1,
         visibility: GPUShaderStage.VERTEX,
         texture: {
-          sampleType: "float",
+          sampleType: "unfilterable-float",
           viewDimension: "2d",
           multisampled: false,
         },
@@ -545,8 +391,8 @@ texture-formats-tier1: ${textureTier1}
     layout: forceCalcComputePipeline.getBindGroupLayout(0),
     entries: [
       { binding: 0, resource: { buffer: uniformBuffer } },
-      { binding: 1, resource: textureViews.state2 }, // latest state after integration
-      { binding: 2, resource: textureViews.gridPoints0 },
+      { binding: 1, resource: { buffer: storage.state } },
+      { binding: 2, resource: textureViews.faceNormals },
       { binding: 3, resource: { buffer: storage.forceValues } },
     ],
     label: "Force calculation compute bind group"
@@ -564,6 +410,33 @@ texture-formats-tier1: ${textureTier1}
     label: "Force integration compute bind group"
   });
 
+  // error measurements for validation
+  const validationRowComputePipeline = newComputePipeline(validationRowShaderCode, "validation row", "auto", {});
+  const validationRowBindGroup = device.createBindGroup({
+    layout: validationRowComputePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: uniformBuffer } },
+      { binding: 1, resource: { buffer: storage.state } },
+      { binding: 2, resource: { buffer: storage.fluxX } },
+      { binding: 3, resource: { buffer: storage.fluxY } },
+      { binding: 4, resource: textureViews.gridArea },
+      { binding: 5, resource: { buffer: storage.validationRows } },
+    ],
+    label: "validation row compute bind group"
+  });
+  const validationSumComputePipeline = newComputePipeline(validationSumShaderCode, "validation sum", "auto", {});
+  const validationSumBindGroup = device.createBindGroup({
+    layout: validationSumComputePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: uniformBuffer } },
+      { binding: 1, resource: { buffer: storage.state } },
+      { binding: 2, resource: { buffer: storage.fluxY } },
+      { binding: 3, resource: textureViews.faceNormals },
+      { binding: 4, resource: { buffer: storage.validationRows } },
+      { binding: 5, resource: { buffer: storage.validationMetrics } },
+    ],
+    label: "validation sum compute bind group"
+  });
 
   // todo: disable graph update when hidden
   lineGraphCtx.configure({
@@ -607,15 +480,39 @@ texture-formats-tier1: ${textureTier1}
   ];
   const gridDispatchSize = wgDispatchSize(gridVertexCount);
   const totalDispatchSize = wgDispatchSize(totalCellCount);
-  const yFluxDispatchSize = wgDispatchSize(yFluxTexSize);
-  const xFluxDispatchSize = wgDispatchSize(xFluxTexSize);
   const simulationDomainDispatchSize = wgDispatchSize(simulationDomain);
+  const ghostCellDispatchSize = [Math.ceil(ghostCellData.length / 4 / 64)];
 
-  function createComputePass(pass, pipeline, bindGroup, dispatchSize = wgDispatchSize(simulationDomain)) {
+  function dispatch(pass, pipeline, bindGroup, dispatchSize = simulationDomainDispatchSize) {
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(...dispatchSize);
-    // pass.end();
+  }
+
+  // update visualization and wave speeds from the latest state, then find the max wave speed for the next dt
+  const cflDispatchSize = [Math.ceil(simulationDomain[0] * simulationDomain[1] / 256)];
+  function dispatchVisAndCFL(pass) {
+    dispatchVis(pass);
+    dispatch(pass, cflReductionComputePipeline, cflReductionBindGroup, cflDispatchSize);
+  }
+  function dispatchVis(pass) {
+    // ghost cells still belong to the previous step
+    dispatch(pass, ghostCellComputePipeline, rkStages[0].ghostCellBindGroup, ghostCellDispatchSize);
+    dispatch(pass, visualizationComputePipeline, visualizationBindGroup, totalDispatchSize);
+  }
+
+  // measure errors of the latest state, its ghost cells have to be up to date
+  function dispatchValidation(pass) {
+    dispatch(pass, fluxComputePipeline, rkStages[0].fluxBindGroup, gridDispatchSize);
+    dispatch(pass, validationRowComputePipeline, validationRowBindGroup, [simulationDomain[1]]);
+    dispatch(pass, validationSumComputePipeline, validationSumBindGroup, [1]);
+  }
+
+  function setInflow(speed) {
+    const inflowV = [speed * xyAoA[0], speed * xyAoA[1]];
+    const rhoE = inPressure / (gamma - 1.0) + 0.5 * speed * speed * inRho;
+    uni.values.inflowV.set(inflowV);
+    uni.values.inState.set([inRho, inflowV[0] * inRho, inflowV[1] * inRho, rhoE]);
   }
 
   // get target frame time by measuring the time of two consecutive frames
@@ -626,39 +523,35 @@ texture-formats-tier1: ${textureTier1}
     });
   });
 
-  updateSolver = (solver) => [verticalFluxComputePipeline, horizontalFluxComputePipeline] = fluxPipelines[solver];
+  updateSolver = (solver) => fluxComputePipeline = fluxPipelines[solver];
 
-  prepareState = () => {
+  prepareState = (initialVel = 0) => {
+    // reset inflow before uploading, otherwise the first frame would run with the old inflow against air at rest
+    actualInflowVel = initialVel;
+    setInflow(initialVel);
     uni.update(device.queue);
+    totalSteps = 0;
+    resetErrorHistory();
     const encoder = device.createCommandEncoder();
 
     const statePrepPass = encoder.beginComputePass();
-    createComputePass(statePrepPass, prepareStateComputePipeline, prepareStateBindGroup, totalDispatchSize);
+    dispatch(statePrepPass, prepareStateComputePipeline, prepareStateBindGroup, totalDispatchSize);
     statePrepPass.end();
-    encoder.copyTextureToTexture(
-      { texture: storage.state0 },
-      { texture: storage.state1 },
-      totalCellCount
-    );
-    encoder.copyTextureToTexture(
-      { texture: storage.state0 },
-      { texture: storage.state2 },
-      totalCellCount
-    );
     // update visualization for initial state and run CFL calculation before sim runs
+    encoder.clearBuffer(storage.maxWaveSpeed);
     const postPass = encoder.beginComputePass();
-    createComputePass(postPass, visualizationComputePipeline, visualizationBindGroup, wgDispatchSize(simulationDomain));
-    createComputePass(postPass, cflReductionComputePipeline, cflReductionBindGroup, [Math.ceil(simulationDomain[0] * simulationDomain[1] / 256)]);
+    dispatchVisAndCFL(postPass);
     postPass.end();
     device.queue.submit([encoder.finish()]);
-    actualInflowVel = 0;
   }
 
   // todo: check residuals after every n iterations and stop if converged
   prepareGrid = () => {
     poissonIterations = 0;
-    let pingPongIndex = 0;
-    
+    // both textures start from the same guess, choose the first one so that the last iteration writes to gridPoints0
+    // rendering reads gridPoints0, so areas and face normals have to come from it as well
+    let pingPongIndex = 1 - maxPoissonIterations % 2;
+
     uni.update(device.queue);
     
     // write boundaries
@@ -668,18 +561,13 @@ texture-formats-tier1: ${textureTier1}
       { offset: 0, bytesPerRow: gridVertexCount[0] * 8, rowsPerImage: gridVertexCount[1] },
       { width: gridVertexCount[0], height: gridVertexCount[1] },
     );
-    device.queue.writeTexture(
-      { texture: storage.gridBoundaries },
-      gridBoundaryData,
-      { offset: 0, bytesPerRow: gridVertexCount[0] * 4, rowsPerImage: gridVertexCount[1] },
-      { width: gridVertexCount[0], height: gridVertexCount[1] },
-    );
+    device.queue.writeBuffer(storage.ghostCells, 0, ghostCellData);
 
     const encoder = device.createCommandEncoder();
 
     // create initial guess using linear interpolation
     const initGuessPass = encoder.beginComputePass();
-    createComputePass(initGuessPass, gridInterpolationComputePipeline, gridInterpolationBindGroup, gridDispatchSize);
+    dispatch(initGuessPass, gridInterpolationComputePipeline, gridInterpolationBindGroup, gridDispatchSize);
     initGuessPass.end();
     encoder.copyTextureToTexture(
       { texture: storage.gridPoints1 },
@@ -689,27 +577,25 @@ texture-formats-tier1: ${textureTier1}
     // iteratively solve elliptic Poisson equation to smooth the grid
     const gridSolveAndFinalizePass = gridTimingHelper.beginComputePass(encoder);
     for (let i = 0; i < maxPoissonIterations; i++) {
-      createComputePass(gridSolveAndFinalizePass, gridEllipticPoissonComputePipeline, gridEllipticPoissonBindGroups[pingPongIndex], gridDispatchSize);
+      dispatch(gridSolveAndFinalizePass, gridEllipticPoissonComputePipeline, gridEllipticPoissonBindGroups[pingPongIndex], gridDispatchSize);
       pingPongIndex = 1 - pingPongIndex;
     }
     poissonIterations = maxPoissonIterations;
 
-    // finalize grid by computing cell areas, face lengths, and cell distances
-    createComputePass(gridSolveAndFinalizePass, gridFinalizeComputePipeline, gridFinalizeBindGroups[pingPongIndex], simulationDomainDispatchSize);
+    // finalize grid by computing cell areas and face normals
+    dispatch(gridSolveAndFinalizePass, gridFinalizeComputePipeline, gridFinalizeBindGroup, gridDispatchSize);
     gridSolveAndFinalizePass.end();
-    // pingPongIndex = 1 - pingPongIndex;
 
     device.queue.submit([encoder.finish()]);
-    setTimeout(() => {
-      gridTimingHelper.getResult().then(gpuTime => gui.io.gridTime(gpuTime / 1e6));
-    }, 100);
+    gridTimingHelper.getResult().then(gpuTime => gui.io.gridTime(gpuTime / 1e6));
     prepareState();
   };
 
   prepareGrid();
 
-  let [rawComputeTime, rawRenderTime, rawPostprocessingTime, rawForceTime, rawGraphTime, avgTimePerStep] = [0, 0, 0, 0, 0, 1];
+  let [rawComputeTime, rawRenderTime, rawPostprocessingTime, rawForceTime, rawGraphTime] = [0, 0, 0, 0, 0];
   const cflReader = new AsyncBufferReader(device, 4, 5);
+  const metricsReader = new AsyncBufferReader(device, 32, 1);
 
   function render() {
     // update performance info
@@ -717,17 +603,13 @@ texture-formats-tier1: ${textureTier1}
     deltaTime += Math.min(startTime - lastFrameTime - deltaTime, 1e4) / filterStrength;
     fps += (1e3 / deltaTime - fps) / filterStrength;
 
-    const run = maxdt > 0;
+    const run = !paused;
     // adaptive time stepping: adjust stepsPerFrame based on how long the last frame took compared to the target frame time
     const totalTime = (rawComputeTime + rawRenderTime + rawPostprocessingTime + rawForceTime + rawGraphTime) / 1e6;
     if (autoStepsPerFrame && totalTime > 0 && run) {
       const timeDifference = (startTime - lastFrameTime) - targetFrameTime;
-      // const timeDifference = totalTime - targetFrameTime;
-      // avgTimePerStep = totalTime / stepsPerFrame * 0.1 + avgTimePerStep * 0.9;
-      // const stepDifference = timeDifference / avgTimePerStep;
       if (totalTime < targetFrameTime - 2) stepsPerFrame += 1;
       stepsPerFrame = Math.max(1, Math.round(stepsPerFrame - Math.min(100, timeDifference) * 0.05));
-      // stepsPerFrame -= stepDifference * 0.1; //Math.max(1, Math.round(stepsPerFrame - Math.min(100, timeDifference) * 0.05));
     }
     
     lastFrameTime = startTime;
@@ -742,57 +624,35 @@ texture-formats-tier1: ${textureTier1}
     if (run) {
       const computePass = computeTimingHelper.beginComputePass(encoder);
       for (let i = 0; i < stepsPerFrame; i++) {
-        // state2 -> state0 (Qn)
-        createComputePass(computePass, boundaryComputePipeline, boundaryBindGroups[0], totalDispatchSize);
-        // state0 -> fluxY
-        createComputePass(computePass, verticalFluxComputePipeline, verticalFluxBindGroups[0], yFluxDispatchSize);
-        // state0 -> fluxX
-        createComputePass(computePass, horizontalFluxComputePipeline, horizontalFluxBindGroups[0], xFluxDispatchSize);
-        // fluxX, fluxY -> residual
-        createComputePass(computePass, residualComputePipeline, residualBindGroup, simulationDomainDispatchSize);
-        // state0 (Qn) + residual -> state1 (Q1)
-        createComputePass(computePass, integrationStage1ComputePipeline, integrationStage1BindGroup, simulationDomainDispatchSize);
+        for (const stage of rkStages) {
+          dispatch(computePass, ghostCellComputePipeline, stage.ghostCellBindGroup, ghostCellDispatchSize);
+          dispatch(computePass, fluxComputePipeline, stage.fluxBindGroup, gridDispatchSize);
+          dispatch(computePass, stage.integrationPipeline, stage.integrationBindGroup);
+        }
 
-        // state1 -> state2 (Q1)
-        createComputePass(computePass, boundaryComputePipeline, boundaryBindGroups[1], totalDispatchSize);
-        // state2 -> fluxY
-        createComputePass(computePass, verticalFluxComputePipeline, verticalFluxBindGroups[1], yFluxDispatchSize);
-        // state2 -> fluxX
-        createComputePass(computePass, horizontalFluxComputePipeline, horizontalFluxBindGroups[1], xFluxDispatchSize);
-        // fluxX, fluxY -> residual
-        createComputePass(computePass, residualComputePipeline, residualBindGroup, simulationDomainDispatchSize);
-        // state0 (Qn), state1 (Q1) + residual -> state2 (Q2)
-        createComputePass(computePass, integrationStage2ComputePipeline, integrationStage2BindGroup, simulationDomainDispatchSize);
-
-        // state2 -> state1 (Q2)
-        createComputePass(computePass, boundaryComputePipeline, boundaryBindGroups[2], totalDispatchSize);
-        // state1 -> fluxY
-        createComputePass(computePass, verticalFluxComputePipeline, verticalFluxBindGroups[2], yFluxDispatchSize);
-        // state1 -> fluxX
-        createComputePass(computePass, horizontalFluxComputePipeline, horizontalFluxBindGroups[2], xFluxDispatchSize);
-        // fluxX, fluxY -> residual
-        createComputePass(computePass, residualComputePipeline, residualBindGroup, simulationDomainDispatchSize);
-        // state0 (Qn), state1 (Q2) + residual -> state2 (Qn+1)
-        createComputePass(computePass, integrationStage3ComputePipeline, integrationStage3BindGroup, simulationDomainDispatchSize);
+        // run CFL every 10 iterations to adjust dt
       }
+      totalSteps += stepsPerFrame;
       // update inflow velocity, will be 1 frame behind
-      actualInflowVel += (inflowVel - actualInflowVel) / (velRampUpStrength / stepsPerFrame * 50);
-      const inflowFinal = [actualInflowVel * xyAoA[0], actualInflowVel * xyAoA[1]];
-      uni.values.inflowV.set(inflowFinal);
-      // compute inflow state
-      const rhoE = inPressure / (gamma - 1.0) + 0.5 * (actualInflowVel * actualInflowVel) * inRho;
-      uni.values.inState.set([inRho, inflowFinal[0] * inRho, inflowFinal[1] * inRho, rhoE]);
+      // exponential approach, never overshoots regardless of stepsPerFrame
+      const targetInflowVel = inflowMach * Math.sqrt(gamma * inPressure / inRho);
+      actualInflowVel += (targetInflowVel - actualInflowVel) * (1 - Math.exp(-stepsPerFrame / (velRampUpStrength * 50)));
+      setInflow(actualInflowVel);
 
       computePass.end();
       cflReader.recordCopy(encoder, storage.maxWaveSpeed);
+      encoder.clearBuffer(storage.maxWaveSpeed);
 
       const postPass = postprocessingTimingHelper.beginComputePass(encoder);
-      createComputePass(postPass, visualizationComputePipeline, visualizationBindGroup, wgDispatchSize(simulationDomain));
-      createComputePass(postPass, cflReductionComputePipeline, cflReductionBindGroup, [Math.ceil(simulationDomain[0] * simulationDomain[1] / 256)]);
+      dispatchVisAndCFL(postPass);
+      // only measure errors again after the previous measurement has been read
+      const measureErrors = metricsReader.pendingCopies === 0;
+      if (measureErrors) dispatchValidation(postPass);
       postPass.end();
+      if (measureErrors) metricsReader.recordCopy(encoder, storage.validationMetrics);
     } else {
       const postPass = postprocessingTimingHelper.beginComputePass(encoder);
-      createComputePass(postPass, visualizationComputePipeline, visualizationBindGroup, wgDispatchSize(simulationDomain));
+      dispatchVis(postPass);
       postPass.end();
     }
 
@@ -806,8 +666,8 @@ texture-formats-tier1: ${textureTier1}
     // graphing, todo: only update when graph is visible, adjust update rate to dt/frame
     if (run) {
       const forceGraphPass = forceCalcTimingHelper.beginComputePass(encoder);
-      createComputePass(forceGraphPass, forceCalcComputePipeline, forceCalcBindGroup, [Math.ceil(simulationDomain[0] / 16)]);
-      createComputePass(forceGraphPass, forceIntegrationComputePipeline, forceIntegrationBindGroup, [1]);
+      dispatch(forceGraphPass, forceCalcComputePipeline, forceCalcBindGroup, [Math.ceil(simulationDomain[0] / 16)]);
+      dispatch(forceGraphPass, forceIntegrationComputePipeline, forceIntegrationBindGroup, [1]);
       forceGraphPass.end();
 
       lineGraphRenderPassDescriptor.colorAttachments[0].view = lineGraphCtx.getCurrentTexture().createView();
@@ -845,7 +705,21 @@ texture-formats-tier1: ${textureTier1}
     // rafId = setTimeout(render, 1000);
   }
 
-  perfIntId = setInterval(async () => {
+  // read a value copied from the GPU, skip if the previous read is still waiting to be mapped
+  const newPoll = (reader, onValue) => {
+    let reading = false;
+    return async () => {
+      if (reading) return;
+      reading = true;
+      const value = await reader.readLatest().finally(() => reading = false);
+      if (value !== undefined) onValue(value);
+    };
+  };
+  const pollMaxWaveSpeed = newPoll(cflReader, (value) =>
+    gui.io.dt(Math.min(maxdt, cflFactor / new Float32Array(new Uint32Array([value]).buffer)[0]) * 1e6));
+  const pollMetrics = newPoll(metricsReader, (values) => updateErrors(new Float32Array(new Uint32Array(values).buffer)));
+
+  perfIntId = setInterval(() => {
     gui.io.fps(fps);
     gui.io.jsTime(jsTime);
     gui.io.frameTime(deltaTime);
@@ -856,15 +730,8 @@ texture-formats-tier1: ${textureTier1}
     gui.io.stepsPerFrame(stepsPerFrame);
     gui.io.forceTime(forceTime / 1e3);
     gui.io.graphTime(graphTime / 1e3);
-    // read CFL value from GPU and cast to float
-    const max = await cflReader.readLatest();
-    const buffer = new ArrayBuffer(4);
-    const intView = new Uint32Array(buffer);
-    const floatView = new Float32Array(buffer);
-    intView[0] = max;
-    if (max !== undefined) {
-      gui.io.dt(cflFactor * 1e6 / floatView[0]);
-    }
+    pollMaxWaveSpeed();
+    pollMetrics();
   }, 100);
 
 
@@ -881,7 +748,7 @@ uni.values.K_p.set([K_p]);
 uni.values.K_u.set([K_u]);
 uni.values.inPressure.set([inPressure]);
 uni.values.inRho.set([inRho]);
-uni.values.cflFactor.set([1.5]);
+uni.values.cflFactor.set([cflFactor]);
 uni.values.muscl.set([1.0]);
 uni.values.contourCompression.set([1.001]);
 uni.values.visMultiplier.set([1.0]);

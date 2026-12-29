@@ -2,7 +2,6 @@ const uni = new Uniforms();
 uni.addUniform("simDomain", "vec2f");
 uni.addUniform("resRatio", "vec2f");
 
-uni.addUniform("objectCenter", "vec2f");
 uni.addUniform("pan", "vec2f");
 
 uni.addUniform("inflowV", "vec2f");
@@ -26,12 +25,16 @@ uni.addUniform("muscl", "f32");
 uni.addUniform("contourCompression", "f32");
 uni.addUniform("visMultiplier", "f32");
 
+uni.addUniform("wallRange", "vec2f"); // cells along the bottom edge of the grid that touch the object
+uni.addUniform("isCGrid", "f32");
+
 uni.finalize();
 
 const graphUni = new Uniforms("GraphUniforms");
 graphUni.addUniform("nPoints", "f32");
-graphUni.addUniform("maxF", "f32");
+graphUni.addUniform("maxF", "f32"); // value at the top edge of the graph
 graphUni.addUniform("writeHead", "f32");
+graphUni.addUniform("refLength", "f32"); // chord, for normalizing Cl and Cd
 graphUni.finalize();
 
 
@@ -39,52 +42,53 @@ graphUni.finalize();
 const Int16Max = 32767;
 
 const storage = {
-  // conformal structured grid 
-  gridPoints0: null,      // rg32float (M+1)x(N+1)  xy points in clip space, derive normals and lengths from this
+  // conformal structured grid of MxN cells
+  gridPoints0: null,      // rg32float (M+1)x(N+1)  xy points in clip space
   gridPoints1: null,      //                        same as above, used for ping-ponging during iterative Poisson solve
-  gridBoundaries: null,   // r32sint   (M+1)x(N+1)  boundary conditions and indices of connections between nonadjacent vertices, use linear buffers instead?
-                          //                        positive: index of connected cell, otherwise: type of boundary (-1: object, -2: domain outer boundary (derive inflow and outflow from normal direction))//-2: inlet, -4: outlet)
-                          // replace with linear indices for 4 sides if no boundaries inside domain?
-  faceLengths: null,      // rgba32float (M)x(N)    lengths of cell faces, used for flux calculations and visualization
-  cellDistances: null,    // rgba32float (M)x(N)    distances from cell centers to adjacent cell centers
+  gridArea: null,         // r32float (M)x(N)       cell areas
+  faceNormals: null,      // rgba32float (M+1)x(N+1) normal vectors of the left and bottom faces of each cell, scaled by face length
 
-  // rgbafloat32 (M)x(N+3) rho, rho*u, rho*v, rho*E
-  state0: null,
-  state1: null,
-  state2: null,
+  // connections and boundary conditions at the edges of the grid, see buildGhostCells
+  ghostCells: null,       // 4*u32 per ghost cell
 
-  // fluxes at cell faces
-  fluxX: null, // (M+1)x(N)
-  fluxY: null, // (M)x(N+1)
+  // 4*f32 (M+4)x(N+4) rho, rho*u, rho*v, rho*E, with 2 ghost cells on every side
+  state: null,            // Qn
+  stateK: null,           // intermediate RK stages
 
-  // residuals
-  residual: null, // (M)x(N)
+  // fluxes at left and bottom faces, multiplied by face length, 4*f32 (M+4)x(N+4)
+  fluxX: null,
+  fluxY: null,
 
   // CFL
-  waveSpeeds: null, // rgba32float (M)x(N)
+  waveSpeeds: null, // f32 (M)x(N)
   maxWaveSpeed: null, // 1*u32 for dt
 
   // visualization
-  vis: null, // (M)x(N)
+  vis: null, // (M+4)x(N+4)
 
   // force calculation and graphing
   forceValues: null,
   forceVector: null,
   ringBuffer: null,
+
+  // error measurements
+  validationRows: null, // 4*f32 (N)
+  validationMetrics: null, // 7*f32
 }
 
 let deltaTime = lastFrameTime = fps = jsTime = renderTime = postprocessingTime = gridTime = targetFrameTime = computeTime = forceTime = graphTime = 0;
 let poissonTime = 0;
 let maxdt = 1e-4;
-let oldDt;
+let paused = false;
 let stepsPerFrame = 70;
 let autoStepsPerFrame = true;
+let totalSteps = 0; // since the last restart
 let cflFactor = 1.5;
 
 // will be set in main.js after pipelines are created
 let prepareState = () => {};
 
-let inflowVel = 3.8;
+let inflowMach = 3.8;
 let actualInflowVel = 0;
 let velRampUpStrength = 128;
 let AoA = 0;
@@ -97,6 +101,7 @@ let K_u = 0.75;
 
 let graphPoints = 256;
 graphUni.values.nPoints.set([graphPoints]);
+graphUni.values.maxF.set([2]);
 
 const simDisplayModes = Object.freeze({
   schlieren: 0,
@@ -174,7 +179,7 @@ gui.addNumericInput("dtPerFrame", true, "dt/frame", { min: 1, max: 100, step: 1,
 document.getElementById("dtPerFrame-container").style.display = "none";
 
 gui.addNumericOutput("mach", "Mach number", "", 2, "sim");
-gui.addNumericInput("inflowVel", true, "Inflow velocity", { min: 0, max: 20, step: 0.01, val: inflowVel, float: 2 }, "sim", (value) => inflowVel = value);
+gui.addNumericInput("inflowVel", true, "Inflow Mach", { min: 0, max: 20, step: 0.01, val: inflowMach, float: 2 }, "sim", (value) => inflowMach = value);
 gui.addNumericInput("rampFactor", true, "V smoothing", { min: 0, max: 10, step: 0.1, val: 7, float: 1 }, "sim", (value) => velRampUpStrength = Math.pow(2, value),
   "How fast the velocity changes when ramping up or down");
 gui.addNumericInput("AoA", true, "Angle of attack", { min: -180, max: 180, step: 1, val: 0, float: 0 }, "sim", (value) => {
@@ -189,15 +194,7 @@ gui.addNumericInput("K_p", true, "K_p", { min: 0, max: 1, step: 0.01, val: K_p, 
 gui.addNumericInput("K_u", true, "K_u", { min: 0, max: 1, step: 0.01, val: K_u, float: 2 }, "sim", (value) => uni.values.K_u.set([value]));
 gui.addCheckbox("muscl", "MUSCL reconstruction", true, "sim", (value) => uni.values.muscl.set([value ? 1 : 0]));
 
-gui.addButton("toggleSim", "Play / Pause", false, "sim", () => {
-  if (oldDt) {
-    maxdt = oldDt;
-    oldDt = null;
-  } else {
-    oldDt = maxdt;
-    maxdt = 0;
-  }
-});
+gui.addButton("toggleSim", "Play / Pause", false, "sim", () => paused = !paused);
 gui.addButton("restart", "Restart", false, "sim", () => prepareState());
 
 gui.addGroup("rendering", "Rendering");
@@ -225,7 +222,6 @@ window.onresize = window.onload = () => {
 };
 
 // handle panning and zooming
-// need to fix zooming
 let isPanning = false;
 let lastMousePos = [0, 0];
 let currentZoom = 1.0;
@@ -244,10 +240,10 @@ canvas.onmousemove = (e) => {
 }
 canvas.onwheel = (e) => {
   const zoomAmount = 1.1;
-  let size = Math.min(canvas.width, canvas.height);
+  // same space as pan: clip space scaled by the aspect ratio correction
   const mousePos = [
-    (e.clientX / window.innerWidth * 2 - 1) * pixelRatio,
-    (1 - e.clientY / window.innerHeight * 2) * pixelRatio
+    (e.clientX / window.innerWidth * 2 - 1) * uni.values.resRatio[0],
+    (1 - e.clientY / window.innerHeight * 2) * uni.values.resRatio[1]
   ]
   const worldMousePos = [
     (mousePos[0] - uni.values.pan[0]) / currentZoom,

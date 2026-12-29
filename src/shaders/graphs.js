@@ -2,12 +2,15 @@
 // calculate forces on aerofoil by integrating pressure along surface, run for the object boundary once per frame or at graph update rate
 // calculate pressure * area for each boundary segment and store in buffer for reduction
 // currently uses cell center pressures, todo: use pressure splitting to get boundary face pressures
+// calculate cross sectional area using unit velocity vector and max/min vertex positions
+// d^2 = (u x v) dot (u x v) / (v dot v) = u dot u - (u dot v)^2 / (v dot v)
 const forceCalcShaderCode = /* wgsl */`
 ${uni.uniformStruct}
+${cellIndexCode}
 
 @group(0) @binding(0) var<uniform> uni: Uniforms;
-@group(0) @binding(1) var state: texture_2d<f32>;   // rgba32float
-@group(0) @binding(2) var gridPoints: texture_2d<f32>; // rg32float
+@group(0) @binding(1) var<storage, read> state: array<vec4f>;
+@group(0) @binding(2) var faceNormals: texture_2d<f32>; // rgba32float
 @group(0) @binding(3) var<storage, read_write> forceValues: array<vec2f>;
 
 override WG_X: u32;
@@ -23,20 +26,18 @@ fn main(
     return;
   }
   
-  let state0 = textureLoad(state, vec2u(idx, 1), 0); // get row 1 to account for ghost cells
+  if (f32(idx) < uni.wallRange.x || f32(idx) >= uni.wallRange.y) { // C-grid seam
+    forceValues[idx] = vec2f(0.0);
+    return;
+  }
+
+  let state0 = state[cellIndex(vec2i(i32(idx), 0))];
   let rho = state0.x;
   let velocity = state0.yz / rho;
   let pressure = (state0.w - 0.5 * rho * dot(velocity, velocity)) * (uni.gamma - 1.0);
 
-  let rightIdx = (idx + 1) % simDomain.x;
-  
-  let vtx1 = textureLoad(gridPoints, vec2u(idx, 0), 0).xy;
-  let vtx2 = textureLoad(gridPoints, vec2u(rightIdx, 0), 0).xy;
-  let faceLength = length(vtx2 - vtx1);
-  let normal = vec2f(vtx2.y - vtx1.y, vtx1.x - vtx2.x) / faceLength;
-
-  // inward normal points towards object, force is pressure * area * normal
-  forceValues[idx] = pressure * faceLength * -normal;
+  // normal points away from object and has the length of the face, force is pressure * area * inward normal
+  forceValues[idx] = -pressure * textureLoad(faceNormals, vec2u(idx, 0), 0).zw;
 }
 `;
 
@@ -88,8 +89,9 @@ fn main(
     // Cl and Cd should have the same scale factor when graphing
     let totalForce = wgShared[0];
     currentForce = totalForce;
-    let vNorm = normalize(uni.inflowV);
-    let invQ = 1 / (0.5 * uni.inRho * dot(uni.inflowV, uni.inflowV));
+    // clamped to avoid NaN when there is no inflow yet
+    let vNorm = uni.inflowV / max(length(uni.inflowV), 1e-6);
+    let invQ = 1 / max(0.5 * uni.inRho * dot(uni.inflowV, uni.inflowV) * graphUni.refLength, 1e-6);
     let Cl = dot(totalForce, vec2f(-vNorm.y, vNorm.x)) * invQ;
     let Cd = dot(totalForce, vNorm) * invQ;
     ring[writeIdx] = vec4f(
@@ -133,10 +135,10 @@ fn vs(
   // need to correct for normal to avoid line thickness decreasing at high slopes
 
   let idx = vIdx / 2u;
-  let dataValue = data[(idx + u32(graphUni.writeHead)) % u32(graphUni.nPoints)][iIdx];
+  let dataValue = data[(idx + u32(graphUni.writeHead)) % u32(graphUni.nPoints)][iIdx] / graphUni.maxF;
   let thickness = 0.02;
   let isOdd = (vIdx & 1u) == 1;
-  let pos = vec2f(f32(idx) / 255.0 * 2.0 - 1.0, select(dataValue, dataValue + thickness, isOdd));
+  let pos = vec2f(f32(idx) / (graphUni.nPoints - 1.0) * 2.0 - 1.0, select(dataValue, dataValue + thickness, isOdd));
   return VertexOut(
     vec4f(pos, 0.0, 1.0),
     pos,

@@ -1,0 +1,11 @@
+{
+  "name": "ausm-webgpu-validation",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node tests.mjs"
+  },
+  "dependencies": {
+    "webgpu": "^0.6.2"
+  }
+}
