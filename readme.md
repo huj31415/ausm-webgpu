@@ -7,6 +7,8 @@ This project implements AUSM-family finite volume schemes on curvilinear body-fi
 * O-grid and C-grid generation using elliptic PDE
   * The C-grid seam starts at the trailing edge and follows its direction
   * Adjustable resolution and domain size, cells stay clustered around the object in larger domains
+* Bodies of revolution (axisymmetric flow), from the same outlines as the 2D objects
+* Rocket nozzle with adjustable expansion ratio, chamber pressure, and chamber temperature
 * SLAU2, SLAU, AUSM<sup>+</sup>-up implementations
   * Supports all-speed flows, from Mach 0.1 to 10+
 * MUSCL reconstructed interface states for sharper shocks
@@ -26,13 +28,27 @@ This project implements AUSM-family finite volume schemes on curvilinear body-fi
 * If you are on a laptop you may need to assign your browser to use discrete GPU for good performance
 
 ### Grid layout and boundary conditions
-The grid is a single block of cells surrounded by 2 layers of ghost cells. `buildGhostCells` in `src/grid.js` makes a list that pairs each ghost cell with the interior cell it gets its state from, and the type of boundary between them (connected, wall, or farfield). The flux and integration shaders don't know about the layout, so a new one only needs a different list.
+The grid is a single block of cells surrounded by 2 layers of ghost cells. `buildGhostCells` in `src/grid.js` makes a list that pairs each ghost cell with the interior cell it gets its state from, and the type of boundary between them (connected, wall, axis, farfield, or reservoir). The flux and integration shaders don't know about the layout, so a new one only needs a different list.
+
+### Bodies of revolution
+Turn on "Body of revolution" and press "Update grid" to spin the upper half of the object around the x axis. Only the half above the axis is simulated, and the other half is drawn as a mirror image. Face lengths and cell areas are multiplied by the distance from the axis, and the integration step adds the pressure on the sides of each slice. The flow has to be symmetric around the axis, so the angle of attack is ignored. C<sub>d</sub> is relative to the frontal area instead of the length.
+
+Thin bodies need a fine grid: on a cone with a slope of 0.1, the pressure is 7% too low at 512\*384 and 2% too low at 1024\*768. With a slope of 0.3 the error is less than 1%.
+
+### Rocket nozzle
+"Load rocket nozzle preset" sets up a hot, high pressure chamber, a converging-diverging nozzle, and a jet flowing into still air. Without "Body of revolution" it is a flat 2D nozzle.
+* **Expansion ratio** is the exit area divided by the throat area, press "Update grid" to apply it
+* **Chamber pressure and temperature** are relative to the surrounding air and can be changed while it is running. A low pressure makes the jet overexpanded, a high pressure underexpanded
+* **Inflow Mach** is the speed of the air outside of the nozzle, like a rocket in flight
+* The thrust coefficient (thrust / chamber pressure / throat area) is shown next to the ideal value for 1D flow, which doesn't include the ~2% lost because the flow leaves the cone at an angle
+
+The gas in the chamber has the same &gamma; as the surrounding air.
 
 ### Validation
 Choose a test case in the Validation section and press "Run test case". The graph shows
 * **Residual**: how quickly density is still changing, decreases as the flow becomes steady
-* **vs exact**: error compared to shock-expansion theory (diamond drag), the Rayleigh pitot formula (cylinder stagnation pressure, supersonic), or zero drag (cylinder, subsonic)
-* **Enthalpy**: average error in total enthalpy, which should be the same everywhere in steady flow
+* **vs exact**: error compared to shock-expansion theory (diamond drag), the Rayleigh pitot formula (cylinder and sphere stagnation pressure, supersonic), zero drag (cylinder and sphere, subsonic), or 1D choked flow (nozzle mass flow)
+* **Enthalpy**: average error in total enthalpy, which should be the same everywhere in steady flow (not shown for the nozzle, the jet and the surrounding air are different)
 * **Wall leak**: mass flux through the object, only rounding error
 
 The errors are also shown for other settings, except for the exact solution if there isn't one. See `validation/` for automated tests.
@@ -48,6 +64,8 @@ The errors are also shown for other settings, except for the exact solution if t
 * Real units
 
 ### Sources
+
+Blazek, J. (2015). Computational Fluid Dynamics: Principles and Applications (3rd ed.). Butterworth-Heinemann.
 
 Kitamura, K., & Shima, E. (2013). Towards shock-stable and accurate hypersonic heating computations: A new pressure flux for AUSM-family schemes. Journal of Computational Physics, 245, 62–83. https://doi.org/10.1016/j.jcp.2013.02.046
 

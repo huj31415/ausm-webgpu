@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { loadApp } from "./app.mjs";
-import { slau, slau2, ausmPlusUp } from "./reference.mjs";
+import { slau, slau2, ausmPlusUp, coneFlow } from "./reference.mjs";
 
 const gridTypes = ["O-grid", "C-grid"];
 const objects = ["polygon", "circle", "naca-4", "airfoil-dat", "sears-haack", "haack-projectile"];
@@ -26,7 +26,7 @@ const checkErrors = (app) => {
 async function forceCoefficients(app) {
   const [forceX, forceY] = await app.read("forceVector");
   const [cos, sin] = app.run("[...xyAoA]");
-  const q = 0.5 * app.run("inRho * actualInflowVel ** 2 * currentObject.length");
+  const q = app.run("referenceForce()");
   return { Cl: (forceY * cos - forceX * sin) / q, Cd: (forceX * cos + forceY * sin) / q };
 }
 
@@ -36,7 +36,7 @@ async function wallLeakage(app) {
   const [start, end] = app.run("[...uni.values.wallRange]");
   let leakage = 0;
   for (let x = start; x < end; x++) leakage += Math.abs(fluxY[app.faceIndex(x, 0)]);
-  return leakage / app.run("inRho * actualInflowVel * currentObject.height");
+  return leakage / app.run("inRho * actualInflowVel * currentObject.frontalArea / currentObject.forceScale[0]");
 }
 
 // number of cells that don't have the right orientation
@@ -57,23 +57,27 @@ const tests = {
   // every cell has to be closed and have the same orientation, at the resolution that the app uses
   async grid() {
     const app = await loadApp({ resolution: [512, 384] });
-    for (const gridType of gridTypes) {
-      for (const object of objects) {
-        app.run(`updateGridBoundaries("${object}", "${gridType}"); prepareGrid()`);
-        await app.idle();
-        const normals = await app.read("faceNormals");
-        const normal = (x, y, isEta) => normals.subarray(app.vertexIndex(x, y) + 2 * isEta, app.vertexIndex(x, y) + 2 * isEta + 2);
-        let openness = 0;
-        for (let y = 0; y < app.N; y++) {
-          for (let x = 0; x < app.M; x++) {
-            const faces = [normal(x, y, 0), normal(x + 1, y, 0), normal(x, y, 1), normal(x, y + 1, 1)];
-            const sum = [0, 1].map((axis) => faces[1][axis] - faces[0][axis] + faces[3][axis] - faces[2][axis]);
-            openness = Math.max(openness, Math.hypot(...sum) / max(faces.map((face) => Math.hypot(...face))));
-          }
+    const cases = [
+      ...gridTypes.flatMap((gridType) => objects.flatMap((object) => [[object, gridType, false], [object, gridType, true]])),
+      ["rocket-nozzle", "", false], ["rocket-nozzle", "", true],
+    ];
+    for (const [object, gridType, revolve] of cases) {
+      app.run(`updateGridBoundaries("${object}", "${gridType}", ${revolve}); prepareGrid()`);
+      await app.idle();
+      const [normals, areas] = [await app.read("faceNormals"), await app.read("gridArea")];
+      const normal = (x, y, isEta) => normals.subarray(app.vertexIndex(x, y) + 2 * isEta, app.vertexIndex(x, y) + 2 * isEta + 2);
+      let openness = 0;
+      for (let y = 0; y < app.N; y++) {
+        for (let x = 0; x < app.M; x++) {
+          const faces = [normal(x, y, 0), normal(x + 1, y, 0), normal(x, y, 1), normal(x, y + 1, 1)];
+          const sum = [0, 1].map((axis) => faces[1][axis] - faces[0][axis] + faces[3][axis] - faces[2][axis]);
+          sum[1] -= areas[4 * (x + y * app.M) + 1]; // the two sides of the slice for bodies of revolution
+          openness = Math.max(openness, Math.hypot(...sum) / max(faces.map((face) => Math.hypot(...face))));
         }
-        check(`${gridType} ${object}, inverted cells`, await countInvertedCells(app), 0);
-        check(`${gridType} ${object}, sum of normals`, openness, 1e-4);
       }
+      const name = [gridType, object, revolve && "revolved"].filter(Boolean).join(" ");
+      check(`${name}, inverted cells`, await countInvertedCells(app), 0);
+      check(`${name}, sum of normals`, openness, 1e-4);
     }
     checkErrors(app);
   },
@@ -169,18 +173,12 @@ const tests = {
   // uniform flow has to stay uniform on any grid, tests the metrics and connections when the object is replaced with a farfield boundary
   async freestream() {
     const app = await loadApp();
-    for (const gridType of gridTypes) {
-      app.run(`{
-        const original = buildGhostCells;
-        buildGhostCells = (cut) => {
-          const entries = original(cut);
-          for (let i = 3; i < entries.length; i += 4) {
-            if ((entries[i] & 3) === ghostTypes.wall) entries[i] += ghostTypes.farfield - ghostTypes.wall | 1 << 3; // normal points into the grid
-          }
-          return entries;
-        };
-      }`);
-      await app.setup({ object: "naca-4", gridType, mach: 0.8, AoA: 20 });
+    app.run(`{
+      const original = buildGhostCells;
+      buildGhostCells = (edges) => original({ ...edges, bottom: (x) => edges.bottom(x) === "wall" ? "farfield" : edges.bottom(x) });
+    }`);
+    for (const [gridType, revolve] of gridTypes.flatMap((gridType) => [[gridType, false], [gridType, true]])) {
+      await app.setup({ object: "naca-4", gridType, revolve, mach: 0.8, AoA: 20 }); // the angle is ignored for bodies of revolution
       await app.frames(5, 100);
       const state = await app.read("state");
       const inflow = app.run("[...uni.values.inState]");
@@ -190,7 +188,7 @@ const tests = {
           for (let i = 0; i < 4; i++) error = Math.max(error, Math.abs(state[app.cellIndex(x, y) + i] - inflow[i]));
         }
       }
-      check(`${gridType}, max difference from inflow after 500 steps`, error, 1e-3);
+      check(`${gridType}${revolve ? " revolved" : ""}, max difference from inflow after 500 steps`, error, 1e-3);
     }
     checkErrors(app);
   },
@@ -303,28 +301,86 @@ const tests = {
     checkErrors(app);
   },
 
-  // run the test cases from the UI and check the numbers that it displays
-  async ui() {
-    const limits = { "Diamond, Mach 2": 0.03, "Diamond, Mach 3, 4°": 0.03, "Cylinder, Mach 3": 0.01, "Cylinder, Mach 0.3": 0.1 };
+  // pressure is constant along the front of a cone in supersonic flow, much lower than on a wedge with the same angle
+  async cone() {
     const app = await loadApp();
-    for (const name of app.run("Object.keys(validationCases)")) {
-      app.io.validationCase.value = name;
-      await app.callbacks.runValidation();
-      const updates = name === "Cylinder, Mach 0.3" ? 120 : 60; // pressure waves from the start take longer to leave in slow flow
-      for (let i = 0; i < updates; i++) {
-        await app.frames(5, 50);
-        await app.updateOutputs();
+    // thicker than the default, a thin cone needs a finer grid: with a slope of 0.1 the error is 11% here, 7% at 512x384, and 2% at 1024x768
+    const slope = 0.3;
+    app.run(`objectOutlines.polygon = (n) => sampleOutline((t) => generatePolygonBoundary(t, 0.1, 4, ${slope}, 0, objectXOffset), n)`);
+    for (const [mach, gridType, solver] of [[2, "O-grid", "SLAU2"], [2, "C-grid", "SLAU"], [3, "O-grid", "AUSM+-up"]]) {
+      await app.setup({ object: "polygon", gridType, revolve: true, mach, solver });
+      await app.advance(2);
+      const [state, grid] = [await app.read("state"), await app.read("gridPoints0")];
+      const middle = app.run("objectXOffset - 0.05"); // of the front half
+      let closest = 0;
+      for (let x = app.run("uni.values.wallRange[0]"); x < app.M; x++) {
+        const distance = (cell) => Math.abs(app.cellCenter(grid, cell, 0)[0] - middle);
+        if (!closest || distance(x) < distance(closest)) closest = x;
       }
-      const last = app.run("errorHistory.samples.at(-1)") ?? {};
-      console.log(`  ${name}: ${app.outputs.exactName}, ${app.outputs.exactValues}`);
-      check(`${name}, error vs exact`, last.exact, limits[name]);
-      check(`${name}, wall leakage`, last.leak, 1e-4);
-      check(`${name}, mean enthalpy error`, last.enthalpy, 0.02);
-      check(`${name}, residual`, last.residual, 0.05);
+      const pressure = (value) => (value * 1.4 - 1) / (0.7 * mach ** 2); // coefficient
+      checkExact(`${gridType}, ${solver}, Mach ${mach}, pressure coefficient`, pressure(app.primitives(state, closest, 0)[3]),
+        pressure(coneFlow(mach, Math.atan(slope)) / 1.4), 0.03);
+      check(`${gridType}, ${solver}, Mach ${mach}, wall leakage`, await wallLeakage(app), 1e-5);
     }
     checkErrors(app);
   },
+
+  // mass flow and thrust of a rocket nozzle, starting with the ramp that the app uses, with each solver at the default CFL factor
+  async nozzle() {
+    const app = await loadApp();
+    const angle = Math.PI / 12; // of the diverging cone
+    for (const [revolve, chamberPressure, solver] of [[true, 100, "SLAU2"], [true, 25, "SLAU"], [true, 400, "AUSM+-up"], [false, 100, "SLAU2"]]) {
+      app.callbacks.solver(solver);
+      app.callbacks.inflowVel(0);
+      app.callbacks.chamberPressure(chamberPressure);
+      app.io.revolve.checked = revolve;
+      await app.updateGrid({ objectType: "rocket-nozzle" });
+      const measurements = [];
+      for (let i = 0; i < 80; i++) {
+        await app.frames(5, 100);
+        await app.updateOutputs();
+        if (i >= 60) measurements.push(app.run("nozzleMeasurement"));
+      }
+      const mean = (key) => measurements.reduce((sum, measurement) => sum + measurement[key] / measurements.length, 0);
+      const name = `${revolve ? "revolved" : "planar"}, ${solver}, chamber pressure ${chamberPressure}`;
+      const { ideal } = measurements.at(-1);
+      checkExact(`${name}, mass flow`, mean("massFlow"), ideal.massFlow, 0.02);
+      // part of the momentum is lost since the flow leaves at an angle
+      const pressureThrust = (ideal.exitPressure - 1 / chamberPressure) * app.run("nozzleAreaRatio");
+      const divergence = revolve ? (1 + Math.cos(angle)) / 2 : Math.sin(angle) / angle;
+      checkExact(`${name}, thrust`, mean("thrust"), (ideal.thrust - pressureThrust) * divergence + pressureThrust, 0.02);
+      check(`${name}, wall leakage`, app.run("errorHistory.samples.at(-1).leak"), 1e-4);
+      check(`${name}, invalid states`, (await app.read("state")).filter(Number.isNaN).length, 0);
+    }
+    checkErrors(app);
+  },
+
+  // run the test cases from the UI and check the numbers that it displays
+  ui: () => runTestCases((name) => !isRevolved(name)),
+  uiRevolved: () => runTestCases(isRevolved),
 };
+
+const isRevolved = (name) => ["Sphere, Mach 3", "Rocket nozzle"].includes(name);
+async function runTestCases(filter) {
+  const limits = { "Diamond, Mach 2": 0.03, "Diamond, Mach 3, 4°": 0.03, "Cylinder, Mach 3": 0.01, "Cylinder, Mach 0.3": 0.1, "Sphere, Mach 3": 0.025, "Rocket nozzle": 0.02 };
+  const app = await loadApp();
+  for (const name of app.run("Object.keys(validationCases)").filter(filter)) {
+    app.io.validationCase.value = name;
+    await app.callbacks.runValidation();
+    const updates = { "Cylinder, Mach 0.3": 120, "Rocket nozzle": 160 }[name] ?? 60; // pressure waves from the start take longer to leave in slow flow
+    for (let i = 0; i < updates; i++) {
+      await app.frames(5, 50);
+      await app.updateOutputs();
+    }
+    const last = app.run("errorHistory.samples.at(-1)") ?? {};
+    console.log(`  ${name}: ${app.outputs.exactName}, ${app.outputs.exactValues}`);
+    check(`${name}, error vs exact`, last.exact, limits[name]);
+    check(`${name}, wall leakage`, last.leak, 1e-4);
+    if (name !== "Rocket nozzle") check(`${name}, mean enthalpy error`, last.enthalpy, 0.02); // different in the jet
+    check(`${name}, residual`, last.residual, name === "Rocket nozzle" ? 0.15 : 0.05); // the edge of the jet is never completely steady
+  }
+  checkErrors(app);
+}
 
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(tests);
 const unknown = names.find((name) => !tests[name]);

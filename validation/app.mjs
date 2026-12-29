@@ -233,8 +233,8 @@ export async function loadApp({ resolution = [256, 192], features, dir = project
     },
 
     // create a grid, and start with uniform flow at the final velocity to skip the ramp
-    async setup({ object = "polygon", gridType = "O-grid", mach = 2, AoA = 0, solver = "SLAU2", cfl = 1 }) {
-      run(`updateGridBoundaries("${object}", "${gridType}"); prepareGrid()`);
+    async setup({ object = "polygon", gridType = "O-grid", revolve = false, mach = 2, AoA = 0, solver = "SLAU2", cfl = 1 }) {
+      run(`updateGridBoundaries("${object}", "${gridType}", ${revolve}); prepareGrid()`);
       callbacks.inflowVel(mach);
       callbacks.AoA(AoA);
       callbacks.solver(solver);

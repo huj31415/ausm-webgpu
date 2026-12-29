@@ -86,24 +86,62 @@ const theory = (() => {
   const pitotPressure = (M) =>
     ((gamma + 1) / 2 * M * M) ** (gamma / (gamma - 1)) * ((gamma + 1) / (2 * gamma * M * M - (gamma - 1))) ** (1 / (gamma - 1));
 
-  return Object.freeze({ totalPressureRatio, prandtlMeyer, obliqueShock, diamondAirfoil, pitotPressure });
+  /**
+   * Quasi one-dimensional flow through a choked nozzle without shocks or separation
+   * @param {number} areaRatio Exit area / throat area
+   * @param {number} pressureRatio Ambient pressure / chamber pressure
+   * @returns {{exitMach: number, exitPressure: number, massFlow: number, thrust: number}} exitPressure is relative to the chamber pressure p0,
+   *   massFlow to throat area * sqrt(p0 * rho0), and thrust to throat area * p0
+   */
+  const nozzle = (areaRatio, pressureRatio) => {
+    const area = (M) => (2 / (gamma + 1) * (1 + (gamma - 1) / 2 * M * M)) ** ((gamma + 1) / (2 * (gamma - 1))) / M;
+    const exitMach = bisect((M) => area(M) - areaRatio, 1, 100);
+    const exitPressure = 1 / totalPressureRatio(exitMach);
+    const massFlow = Math.sqrt(gamma) * (2 / (gamma + 1)) ** ((gamma + 1) / (2 * (gamma - 1)));
+    const exitVelocity = Math.sqrt(2 * gamma / (gamma - 1) * (1 - exitPressure ** ((gamma - 1) / gamma))); // relative to sqrt(p0 / rho0)
+    return { exitMach, exitPressure, massFlow, thrust: massFlow * exitVelocity + (exitPressure - pressureRatio) * areaRatio };
+  };
+
+  return Object.freeze({ totalPressureRatio, prandtlMeyer, obliqueShock, diamondAirfoil, pitotPressure, nozzle });
 })();
 
 const diamondHalfAngle = Math.atan(0.1); // of the "polygon" object
 
+let nozzleMeasurement; // latest result of measureNozzle
+
+// mass flow and thrust coefficient of the rocket nozzle, normalized like theory.nozzle
+function measureNozzle({ force: [forceX], leftMassFlux, leftMomentumFlux }) {
+  const { refArea, forceScale: [scale] } = currentObject;
+  const { pressure, density } = chamberState();
+  // thrust is the momentum leaving through the exit: what enters from the chamber plus the force of the wall on the flow
+  const exitArea = refArea * nozzleAreaRatio;
+  return {
+    massFlow: leftMassFlux * scale / (refArea * Math.sqrt(pressure * density)),
+    thrust: ((leftMomentumFlux - forceX) * scale - inPressure * exitArea) / (refArea * pressure),
+    ideal: theory.nozzle(nozzleAreaRatio, inPressure / pressure),
+  };
+}
+
 /**
  * Exact solution that applies to the current object and flow, if there is one
- * @param {{maxWallPressure: number, force: number[]}} metrics
+ * @param {{maxWallPressure: number, force: number[], leftMassFlux: number, leftMomentumFlux: number}} metrics
  * @returns {{name: string, value: number, exact: number, error: number} | null}
  */
-function compareToExact({ maxWallPressure, force: [forceX, forceY] }) {
+function compareToExact(metrics) {
+  const relative = (name, value, exact) => ({ name, value, exact, error: Math.abs(value / exact - 1) });
+  if (currentObject.isNozzle) {
+    if (chamberLevel < 0.99) return null; // still increasing pressure
+    const { massFlow, ideal } = measureNozzle(metrics);
+    return relative("mass flow, choked 1D", massFlow, ideal.massFlow);
+  }
+
+  const { maxWallPressure, force: [forceX, forceY] } = metrics;
   const M = actualInflowVel / Math.sqrt(gamma * inPressure / inRho);
   if (!(M > 0) || Math.abs(M / inflowMach - 1) > 0.01) return null; // still changing velocity
-  const q = 0.5 * inRho * actualInflowVel ** 2 * currentObject.length;
-  const Cd = (forceX * xyAoA[0] + forceY * xyAoA[1]) / q;
-  const relative = (name, value, exact) => ({ name, value, exact, error: Math.abs(value / exact - 1) });
+  const [scaleX, scaleY] = currentObject.forceScale;
+  const Cd = (forceX * scaleX * xyAoA[0] + forceY * scaleY * xyAoA[1]) / referenceForce();
 
-  if (currentObject.type === "polygon") {
+  if (currentObject.type === "polygon" && !currentObject.axisymmetric) {
     const exact = theory.diamondAirfoil(M, diamondHalfAngle, AoA * Math.PI / 180);
     return exact && relative("Cd, shock-expansion", Cd, exact.Cd);
   } else if (currentObject.type === "circle") {
@@ -118,10 +156,12 @@ function compareToExact({ maxWallPressure, force: [forceX, forceY] }) {
 // ---------------------------------------------------------------------------
 
 const validationCases = Object.freeze({
-  "Diamond, Mach 2": { objectType: "polygon", inflowVel: 2, AoA: 0 },
-  "Diamond, Mach 3, 4°": { objectType: "polygon", inflowVel: 3, AoA: 4 },
-  "Cylinder, Mach 3": { objectType: "circle", inflowVel: 3, AoA: 0 },
-  "Cylinder, Mach 0.3": { objectType: "circle", inflowVel: 0.3, AoA: 0 },
+  "Diamond, Mach 2": { objectType: "polygon", revolve: false, inflowVel: 2, AoA: 0 },
+  "Diamond, Mach 3, 4°": { objectType: "polygon", revolve: false, inflowVel: 3, AoA: 4 },
+  "Cylinder, Mach 3": { objectType: "circle", revolve: false, inflowVel: 3, AoA: 0 },
+  "Cylinder, Mach 0.3": { objectType: "circle", revolve: false, inflowVel: 0.3, AoA: 0 },
+  "Sphere, Mach 3": { objectType: "circle", revolve: true, inflowVel: 3, AoA: 0 },
+  "Rocket nozzle": nozzlePreset,
 });
 
 const errorSeries = Object.freeze([
@@ -134,15 +174,11 @@ const errorSeries = Object.freeze([
 gui.addGroup("validation", "Validation");
 gui.addDropdown("validationCase", "Test case", Object.keys(validationCases), "validation", null, () => {});
 gui.addButton("runValidation", "Run test case", true, "validation", async () => {
-  const setInput = (id, value) => {
-    gui.io[id].value = value;
-    gui.io[id].dispatchEvent(new Event(id === "objectType" ? "change" : "input"));
-  };
-  Object.entries(validationCases[gui.io.validationCase.value]).forEach(([id, value]) => setInput(id, value));
-  setInput("cflFactor", 1);
+  applySettings({ ...validationCases[gui.io.validationCase.value], cflFactor: 1 });
   await updateGrid();
   // start at the final velocity, reaches steady state sooner than accelerating from rest
-  prepareState(inflowMach * Math.sqrt(gamma * inPressure / inRho));
+  // not for the rocket nozzle, pressure waves would bounce around in the chamber for a long time after a sudden start
+  if (!currentObject.isNozzle) prepareState(inflowMach * Math.sqrt(gamma * inPressure / inRho));
   paused = false;
 });
 gui.addStringOutput("exactName", "Exact solution", "", "validation");
@@ -162,18 +198,27 @@ function resetErrorHistory() {
  * Normalize measurements from the GPU, display them, and add them to the graph
  * @param {Float32Array} data Metrics struct from validationSumShaderCode
  */
-function updateErrors([residual, enthalpy, maxEnthalpy, wallMassFlux, maxWallPressure, forceX, forceY]) {
-  if (!(actualInflowVel > 0)) return;
-  const a = Math.sqrt(gamma * inPressure / inRho);
-  const comparison = compareToExact({ maxWallPressure, force: [forceX, forceY] });
+function updateErrors([residual, enthalpy, maxEnthalpy, wallMassFlux, maxWallPressure, forceX, forceY, leftMassFlux, leftMomentumFlux]) {
+  const { isNozzle, length, frontalArea, forceScale } = currentObject;
+  const chamber = chamberState();
+  // mass flow per area to compare the residual and wall leakage to
+  const refMassFlux = isNozzle ? Math.sqrt(chamber.pressure * chamber.density) : inRho * actualInflowVel;
+  if (!(refMassFlux > 0)) return;
+  const metrics = { maxWallPressure, force: [forceX, forceY], leftMassFlux, leftMomentumFlux };
+  const comparison = compareToExact(metrics);
   const errors = {
     step: totalSteps,
-    residual: residual * currentObject.length / (inRho * (actualInflowVel + a)), // relative change while crossing the object
+    residual: residual * length / (refMassFlux + inRho * Math.sqrt(gamma * inPressure / inRho)), // relative change while crossing the object
     exact: comparison?.error,
-    enthalpy, // only conserved along streamlines when steady
-    leak: wallMassFlux / (inRho * actualInflowVel * currentObject.height), // relative to mass flow through the frontal area
+    enthalpy: isNozzle ? undefined : enthalpy, // only conserved along streamlines when steady, jet and ambient air have different values
+    leak: wallMassFlux * forceScale[0] / (refMassFlux * (isNozzle ? currentObject.refArea : frontalArea)), // relative to mass flow through the frontal area or throat
   };
 
+  if (isNozzle) {
+    const { thrust, ideal } = nozzleMeasurement = measureNozzle(metrics);
+    gui.io.nozzleExit(`${ideal.exitMach.toFixed(2)}, ${(ideal.exitPressure * chamber.pressure / inPressure).toFixed(2)}`);
+    gui.io.nozzleThrust(`${thrust.toFixed(3)} / ${ideal.thrust.toFixed(3)}`);
+  }
   gui.io.exactName(comparison?.name ?? "none for this setup");
   gui.io.exactValues(comparison ? `${comparison.value.toFixed(4)} / ${comparison.exact.toFixed(4)}` : "-");
   errorSeries.forEach(({ key }) => gui.io[`${key}Error`](errors[key]?.toExponential(1) ?? "-"));

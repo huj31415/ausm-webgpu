@@ -87,15 +87,14 @@ fn main(
   }
   if (lidx == 0u) {
     // Cl and Cd should have the same scale factor when graphing
-    let totalForce = wgShared[0];
+    let totalForce = wgShared[0] * graphUni.forceScale;
     currentForce = totalForce;
-    // clamped to avoid NaN when there is no inflow yet
-    let vNorm = uni.inflowV / max(length(uni.inflowV), 1e-6);
-    let invQ = 1 / max(0.5 * uni.inRho * dot(uni.inflowV, uni.inflowV) * graphUni.refLength, 1e-6);
-    let Cl = dot(totalForce, vec2f(-vNorm.y, vNorm.x)) * invQ;
-    let Cd = dot(totalForce, vNorm) * invQ;
+    let direction = graphUni.flowDirection;
+    let invRefForce = 1 / max(graphUni.refForce, 1e-6); // clamped to avoid NaN when there is no inflow yet
+    let Cl = dot(totalForce, vec2f(-direction.y, direction.x)) * invRefForce;
+    let Cd = dot(totalForce, direction) * invRefForce;
     ring[writeIdx] = vec4f(
-      length(totalForce) * sign(dot(totalForce, vNorm)),
+      length(totalForce) * sign(dot(totalForce, direction)),
       Cl,
       Cd,
       Cl / Cd

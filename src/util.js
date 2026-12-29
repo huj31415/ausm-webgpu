@@ -26,8 +26,13 @@ uni.addUniform("contourCompression", "f32");
 uni.addUniform("visMultiplier", "f32");
 
 uni.addUniform("wallRange", "vec2f"); // cells along the bottom edge of the grid that touch the object
-uni.addUniform("isCGrid", "f32");
+uni.addUniform("gridEdges", "vec2f"); // movement of vertices on the left and right edge, see updateGridBoundaries
+uni.addUniform("topIsAxis", "f32");
+uni.addUniform("keepSpacing", "f32");
 uni.addUniform("growthRatio", "f32"); // height of each cell relative to the one below it
+
+uni.addUniform("axisymmetric", "f32"); // body of revolution around the x axis
+uni.addUniform("chamber", "vec2f"); // total pressure and density in the rocket nozzle reservoir
 
 uni.finalize();
 
@@ -35,7 +40,9 @@ const graphUni = new Uniforms("GraphUniforms");
 graphUni.addUniform("nPoints", "f32");
 graphUni.addUniform("maxF", "f32"); // value at the top edge of the graph
 graphUni.addUniform("writeHead", "f32");
-graphUni.addUniform("refLength", "f32"); // chord, for normalizing Cl and Cd
+graphUni.addUniform("refForce", "f32"); // dynamic pressure * reference area, for normalizing Cl and Cd
+graphUni.addUniform("forceScale", "vec2f"); // from the simulated half to the whole object
+graphUni.addUniform("flowDirection", "vec2f");
 graphUni.finalize();
 
 
@@ -46,7 +53,8 @@ const storage = {
   // conformal structured grid of MxN cells
   gridPoints0: null,      // rg32float (M+1)x(N+1)  xy points in clip space
   gridPoints1: null,      //                        same as above, used for ping-ponging during iterative Poisson solve
-  gridArea: null,         // r32float (M)x(N)       cell areas
+  // for bodies of revolution, areas become volumes and face lengths become areas (per radian around the axis)
+  gridArea: null,         // rg32float (M)x(N)      cell areas, 2nd component is only for bodies of revolution: area before revolving
   faceNormals: null,      // rgba32float (M+1)x(N+1) normal vectors of the left and bottom faces of each cell, scaled by face length
 
   // connections and boundary conditions at the edges of the grid, see buildGhostCells
@@ -73,7 +81,7 @@ const storage = {
 
   // error measurements
   validationRows: null, // 4*f32 (N)
-  validationMetrics: null, // 7*f32
+  validationMetrics: null, // 9*f32
 }
 
 let deltaTime = lastFrameTime = fps = jsTime = renderTime = postprocessingTime = gridTime = targetFrameTime = computeTime = forceTime = graphTime = 0;
@@ -86,6 +94,25 @@ let totalSteps = 0; // since the last restart
 let cflFactor = 1.5;
 const dtUpdateInterval = 10; // steps
 
+// angle of attack is ignored when only half of the domain is simulated
+function updateFlowDirection() {
+  const angle = isHalfPlane ? 0 : AoA * Math.PI / 180;
+  xyAoA = [Math.cos(angle), Math.sin(angle)];
+  document.getElementById("AoA-container").style.display = isHalfPlane ? "none" : "";
+}
+
+// total pressure and density of the rocket nozzle reservoir
+function chamberState() {
+  const pressure = inPressure * (1 + (chamberPressure - 1) * chamberLevel);
+  return { pressure, density: pressure / (chamberTemperature * inPressure / inRho) };
+}
+
+// for normalizing forces: dynamic pressure * reference area, or chamber pressure * throat area for a rocket nozzle
+function referenceForce() {
+  const pressure = currentObject.isNozzle ? chamberState().pressure : 0.5 * inRho * actualInflowVel ** 2;
+  return pressure * currentObject.refArea;
+}
+
 // will be set in main.js after pipelines are created
 let prepareState = () => {};
 
@@ -94,6 +121,10 @@ let actualInflowVel = 0;
 let velRampUpStrength = 128;
 let AoA = 0;
 let xyAoA = [1, 0];
+let isHalfPlane = false; // bodies of revolution and nozzles, the flow has to be symmetric about the x axis
+let chamberPressure = 100; // relative to the inflow
+let chamberTemperature = 10;
+let chamberLevel = 0; // from inflow pressure to chamber pressure, ramps up to 1
 let gamma = 1.4;
 let inPressure = 1.0 / gamma;
 let inRho = 1.0;
@@ -186,12 +217,17 @@ gui.addNumericInput("rampFactor", true, "V smoothing", { min: 0, max: 10, step: 
   "How fast the velocity changes when ramping up or down");
 gui.addNumericInput("AoA", true, "Angle of attack", { min: -180, max: 180, step: 1, val: 0, float: 0 }, "sim", (value) => {
   AoA = value;
-  let AoARad = AoA * Math.PI / 180;
-  xyAoA[0] = Math.cos(AoARad);
-  xyAoA[1] = Math.sin(AoARad);
+  updateFlowDirection();
 });
 gui.addNumericInput("inPressure", true, "Inflow pressure", { min: 0.01, max: 2, step: 0.01, val: inPressure, float: 3 }, "sim", (value) => uni.values.inPressure.set([inPressure = value]));
 gui.addNumericInput("inRho", true, "Inflow density", { min: 0.01, max: 2, step: 0.01, val: inRho, float: 3 }, "sim", (value) => uni.values.inRho.set([inRho = value]));
+gui.addGroup("nozzle-container", "", "", "sim"); // only visible for the rocket nozzle
+gui.addNumericInput("chamberPressure", true, "Chamber pressure", { min: 2, max: 500, step: 1, val: chamberPressure, float: 0 }, "nozzle-container", (value) => chamberPressure = value,
+  "Total pressure in the reservoir / inflow pressure");
+gui.addNumericInput("chamberTemperature", true, "Chamber temp", { min: 1, max: 15, step: 0.1, val: chamberTemperature, float: 1 }, "nozzle-container", (value) => chamberTemperature = value,
+  "Total temperature in the reservoir / inflow temperature");
+gui.addStringOutput("nozzleExit", "Ideal exit Mach, p/p∞", "", "nozzle-container");
+gui.addStringOutput("nozzleThrust", "Thrust coefficient / ideal", "", "nozzle-container");
 gui.addNumericInput("K_p", true, "K_p", { min: 0, max: 1, step: 0.01, val: K_p, float: 2 }, "sim", (value) => uni.values.K_p.set([value]));
 gui.addNumericInput("K_u", true, "K_u", { min: 0, max: 1, step: 0.01, val: K_u, float: 2 }, "sim", (value) => uni.values.K_u.set([value]));
 gui.addCheckbox("muscl", "MUSCL reconstruction", true, "sim", (value) => uni.values.muscl.set([value ? 1 : 0]));

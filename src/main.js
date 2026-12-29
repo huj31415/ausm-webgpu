@@ -84,7 +84,7 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
 
   storage.gridPoints0 = new2dTexture("gridPoints0", gridVertexCount, `rg32float`, true);
   storage.gridPoints1 = new2dTexture("gridPoints1", gridVertexCount, `rg32float`, true);
-  storage.gridArea = new2dTexture("gridArea", simulationDomain, `r32float`);
+  storage.gridArea = new2dTexture("gridArea", simulationDomain, `rg32float`);
   storage.faceNormals = new2dTexture("faceNormals", gridVertexCount, `rgba32float`);
   storage.vis = new2dTexture("visualization", totalCellCount, `rgba8unorm`);
 
@@ -102,8 +102,9 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
   storage.fluxY = newStorageBuffer("fluxY", cellBufferSize);
   storage.ghostCells = newStorageBuffer("ghostCells", ghostCellData.byteLength, GPUBufferUsage.COPY_DST);
 
+  const validationMetricsSize = 9 * 4;
   storage.validationRows = newStorageBuffer("validationRows", simulationDomain[1] * 16);
-  storage.validationMetrics = newStorageBuffer("validationMetrics", 32, GPUBufferUsage.COPY_SRC);
+  storage.validationMetrics = newStorageBuffer("validationMetrics", validationMetricsSize, GPUBufferUsage.COPY_SRC);
 
   storage.maxWaveSpeed = device.createBuffer({
     size: 4,
@@ -438,6 +439,7 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
       { binding: 3, resource: textureViews.faceNormals },
       { binding: 4, resource: { buffer: storage.validationRows } },
       { binding: 5, resource: { buffer: storage.validationMetrics } },
+      { binding: 6, resource: { buffer: storage.fluxX } },
     ],
     label: "validation sum compute bind group"
   });
@@ -516,6 +518,10 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
     const rhoE = inPressure / (gamma - 1.0) + 0.5 * speed * speed * inRho;
     uni.values.inflowV.set(inflowV);
     uni.values.inState.set([inRho, inflowV[0] * inRho, inflowV[1] * inRho, rhoE]);
+    const { pressure, density } = chamberState();
+    uni.values.chamber.set([pressure, density]);
+    graphUni.values.refForce.set([referenceForce()]);
+    graphUni.values.flowDirection.set(xyAoA);
   }
 
   // get target frame time by measuring the time of two consecutive frames
@@ -531,6 +537,7 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
   prepareState = (initialVel = 0) => {
     // reset inflow before uploading, otherwise the first frame would run with the old inflow against air at rest
     actualInflowVel = initialVel;
+    chamberLevel = 0;
     setInflow(initialVel);
     uni.update(device.queue);
     totalSteps = 0;
@@ -606,7 +613,7 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
 
   let [rawComputeTime, rawRenderTime, rawPostprocessingTime, rawForceTime, rawGraphTime] = [0, 0, 0, 0, 0];
   const cflReader = new AsyncBufferReader(device, 4, 5);
-  const metricsReader = new AsyncBufferReader(device, 32, 1);
+  const metricsReader = new AsyncBufferReader(device, validationMetricsSize, 1);
 
   function render() {
     // update performance info
@@ -648,7 +655,9 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
       // update inflow velocity, will be 1 frame behind
       // exponential approach, never overshoots regardless of stepsPerFrame
       const targetInflowVel = inflowMach * Math.sqrt(gamma * inPressure / inRho);
-      actualInflowVel += (targetInflowVel - actualInflowVel) * (1 - Math.exp(-stepsPerFrame / (velRampUpStrength * 50)));
+      const rampProgress = 1 - Math.exp(-stepsPerFrame / (velRampUpStrength * 50));
+      actualInflowVel += (targetInflowVel - actualInflowVel) * rampProgress;
+      chamberLevel += (1 - chamberLevel) * rampProgress;
       setInflow(actualInflowVel);
 
       computePass.end();
@@ -671,7 +680,7 @@ maxStorageBufferBindingSize: ${maxStorageBufferBindingSize}
     const renderPass = renderTimingHelper.beginRenderPass(encoder, renderPassDescriptor);
     renderPass.setPipeline(renderPipelines[gridDisplayProperties[gridDisplayMode][0]]);
     renderPass.setBindGroup(0, renderBindGroup);
-    renderPass.draw(numVertices);
+    renderPass.draw(numVertices, isHalfPlane ? 2 : 1); // with mirror image
     renderPass.end();
 
     // graphing, todo: only update when graph is visible, adjust update rate to dt/frame

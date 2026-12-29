@@ -8,7 +8,7 @@ ${cellIndexCode}
 @group(0) @binding(1) var<storage, read> state: array<vec4f>;
 @group(0) @binding(2) var<storage, read> fluxX: array<vec4f>;
 @group(0) @binding(3) var<storage, read> fluxY: array<vec4f>;
-@group(0) @binding(4) var gridArea: texture_2d<f32>; // r32float
+@group(0) @binding(4) var gridArea: texture_2d<f32>; // rg32float
 @group(0) @binding(5) var<storage, read_write> rows: array<vec4f>; // (drho/dt)^2 * area, enthalpy error * area, max enthalpy error, area
 
 const blockSize = 256u;
@@ -70,6 +70,8 @@ struct Metrics {
   maxWallPressure: f32,
   forceX: f32,
   forceY: f32,
+  leftMassFlux: f32,  // through the left edge of the grid, inflow of the rocket nozzle
+  leftMomentumFlux: f32,
 };
 
 @group(0) @binding(0) var<uniform> uni: Uniforms;
@@ -78,12 +80,15 @@ struct Metrics {
 @group(0) @binding(3) var faceNormals: texture_2d<f32>; // rgba32float
 @group(0) @binding(4) var<storage, read> rows: array<vec4f>;
 @group(0) @binding(5) var<storage, read_write> metrics: Metrics;
+@group(0) @binding(6) var<storage, read> fluxX: array<vec4f>;
 
 @compute @workgroup_size(1)
 fn main() {
   var total = vec4f(0.0);
+  var leftFlux = vec2f(0.0);
   for (var y = 0u; y < u32(uni.simDomain.y); y++) {
     total = vec4f(total.xy + rows[y].xy, max(total.z, rows[y].z), total.w + rows[y].w);
+    leftFlux += fluxX[y * STRIDE].xy;
   }
 
   var wallMassFlux = 0.0;
@@ -97,6 +102,6 @@ fn main() {
     wallMassFlux += abs(fluxY[x].x); // y = 0 faces
   }
 
-  metrics = Metrics(sqrt(total.x / total.w), total.y / total.w, total.z, wallMassFlux, maxWallPressure, force.x, force.y);
+  metrics = Metrics(sqrt(total.x / total.w), total.y / total.w, total.z, wallMassFlux, maxWallPressure, force.x, force.y, leftFlux.x, leftFlux.y);
 }
 `;

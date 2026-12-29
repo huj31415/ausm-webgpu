@@ -65,3 +65,41 @@ export function ausmPlusUp(leftState, rightState, normal, { machInf, Kp, Ku }) {
   const p = pressureL * left.p + pressureR * right.p - Ku * pressureL * pressureR * 2 * meanRho * fa * a * (right.Un - left.Un);
   return upwind(left, right, normal, a * M * (M > 0 ? left.rho : right.rho), p);
 }
+
+/**
+ * Pressure on the surface of a cone in supersonic flow / freestream pressure
+ * Integrates the Taylor-Maccoll equation from the shock to the surface, Anderson, "Modern Compressible Flow", ch. 10
+ * Velocities are relative to the maximum velocity (expansion into vacuum)
+ */
+export function coneFlow(mach, halfAngle) {
+  const pressureFactor = (speed) => (1 - speed ** 2) ** (gamma / (gamma - 1)); // p / p0
+  const solve = (shockAngle) => {
+    const Mn2 = (mach * Math.sin(shockAngle)) ** 2;
+    const densityRatio = (gamma + 1) * Mn2 / ((gamma - 1) * Mn2 + 2);
+    const pressureRatio = 1 + 2 * gamma / (gamma + 1) * (Mn2 - 1);
+    const speed = Math.sqrt(1 / (1 + 2 / ((gamma - 1) * mach ** 2)));
+    // radial and angular velocity behind the shock
+    let [angle, vr, vt] = [shockAngle, speed * Math.cos(shockAngle), -speed * Math.sin(shockAngle) / densityRatio];
+    const pressureBehindShock = pressureFactor(Math.hypot(vr, vt));
+    const derivative = (angle, vr, vt) => {
+      const c = (gamma - 1) / 2 * (1 - vr ** 2 - vt ** 2);
+      return [vt, (vt ** 2 * vr - c * (2 * vr + vt / Math.tan(angle))) / (c - vt ** 2)];
+    };
+    const h = -1e-5;
+    while (vt < 0) { // no flow through the surface
+      const k1 = derivative(angle, vr, vt);
+      const k2 = derivative(angle + h / 2, vr + h / 2 * k1[0], vt + h / 2 * k1[1]);
+      vr += h * k2[0];
+      vt += h * k2[1];
+      angle += h;
+    }
+    return { surfaceAngle: angle, pressure: pressureRatio * pressureFactor(vr) / pressureBehindShock };
+  };
+  let [low, high] = [Math.asin(1 / mach) + 1e-6, Math.PI / 4];
+  for (let i = 0; i < 30; i++) {
+    const mid = (low + high) / 2;
+    if (solve(mid).surfaceAngle < halfAngle) low = mid;
+    else high = mid;
+  }
+  return solve(high).pressure;
+}

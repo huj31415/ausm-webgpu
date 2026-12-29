@@ -45,11 +45,29 @@ struct GhostCell {
 };
 const CONNECTED = ${ghostTypes.connected}u;
 const WALL = ${ghostTypes.wall}u;
+const RESERVOIR = ${ghostTypes.reservoir}u;
 
 @group(0) @binding(0) var<uniform> uni: Uniforms;
 @group(0) @binding(1) var<storage, read> ghostCells: array<GhostCell>;
 @group(0) @binding(2) var faceNormals: texture_2d<f32>; // rgba32float
 @group(0) @binding(3) var<storage, read_write> state: array<vec4f>;
+
+// inflow from a large tank with a given total pressure and density, normal to the boundary
+// combines the outgoing Riemann invariant with constant total enthalpy, "Computational Fluid Dynamics: Principles and Applications", Blazek, ch. 8
+fn reservoirInflow(rho_int: f32, u_int: vec2f, p_int: f32, normal: vec2f) -> vec4f {
+  let p0 = uni.chamber.x;
+  let rho0 = uni.chamber.y;
+  let a02 = uni.gamma * p0 / rho0;
+  let k = 2.0 / (uni.gamma - 1.0);
+  let J = dot(u_int, normal) + k * sqrt(uni.gamma * p_int / rho_int);
+  // a^2 * k/2 + u^2 / 2 = a0^2 * k/2 with u = k * a - J (into the domain)
+  let a = (J + sqrt(max(0.0, (1.0 + k) * a02 - J * J / k))) / (1.0 + k);
+  let a_min = sqrt(a02 * k / (k + 1.0)); // sonic
+  let a2 = clamp(a, a_min, sqrt(a02)) * clamp(a, a_min, sqrt(a02)); // no backflow
+  let rho = rho0 * pow(a2 / a02, 0.5 * k);
+  let p = rho * a2 / uni.gamma;
+  return vec4f(rho, -normal * rho * sqrt(k * max(0.0, a02 - a2)), 0.5 * k * p + 0.5 * rho * k * max(0.0, a02 - a2));
+}
 
 @compute @workgroup_size(64)
 fn main(
@@ -77,8 +95,14 @@ fn main(
     return;
   }
 
-  // farfield
   var ghostState: vec4f;
+  if (boundaryType == RESERVOIR) {
+    let p = max(1e-7, (interiorState.w - 0.5 * rho_int * dot(u_int, u_int)) * (uni.gamma - 1.0));
+    state[cell.ghost] = reservoirInflow(rho_int, u_int, p, normal);
+    return;
+  }
+
+  // farfield
   let u_normal_inf = dot(normal, uni.inflowV); // negative for inflow, positive for outflow
   if (u_normal_inf < 0.0) {
     // inflow
@@ -97,15 +121,27 @@ fn main(
       ghostState = interiorState;
     } else if (u_normal_inf < a_inf) {
       // subsonic outflow using Riemann invariants: outgoing from interior, incoming from freestream
-      let J_int = u_normal_int + 2 * a_int * gammaMinus1Inv;
-      let J_ext = u_normal_inf - 2 * a_inf * gammaMinus1Inv;
+      // both have to be for gas with the same entropy, otherwise there is a false pressure difference between hot and cold gas
+      let k = 2.0 * gammaMinus1Inv;
+      let expansion = pow(uni.inPressure / P_int, 0.5 / (uni.gamma * gammaMinus1Inv)); // ratio of sound speeds when going from interior to freestream pressure
 
       // velocity in normal direction from Riemann invariants, tangential velocity and entropy from interior
-      let u_normal_ghost = 0.5 * (J_int + J_ext);
-      let a_ghost = max(a_int * 0.1, 0.25 * (J_int - J_ext) * (uni.gamma - 1.0));
-      let rho_ghost = max(1e-6, rho_int * pow(a_ghost / a_int, 2.0 * gammaMinus1Inv));
-
-      let vel_ghost = (u_normal_ghost - u_normal_int) * normal + u_int;
+      var u_normal_ghost = 0.5 * (u_normal_int + u_normal_inf + k * a_int * (1.0 - expansion));
+      var a_ghost = 0.5 * ((u_normal_int - u_normal_inf) / k + a_int * (1.0 + expansion));
+      var a_ref = a_int;
+      var rho_ref = rho_int;
+      var u_tangential = u_int - u_normal_int * normal;
+      if (u_normal_ghost < 0.0) {
+        // flows back in, entropy and tangential velocity from freestream
+        u_normal_ghost = 0.5 * (u_normal_int + u_normal_inf + k * a_inf * (1.0 / expansion - 1.0));
+        a_ghost = 0.5 * ((u_normal_int - u_normal_inf) / k + a_inf * (1.0 / expansion + 1.0));
+        a_ref = a_inf;
+        rho_ref = uni.inRho;
+        u_tangential = uni.inflowV - u_normal_inf * normal;
+      }
+      a_ghost = max(a_ref * 0.1, a_ghost);
+      let rho_ghost = max(1e-6, rho_ref * pow(a_ghost / a_ref, k));
+      let vel_ghost = u_normal_ghost * normal + u_tangential;
       let rhoE_ghost = max(1e-6, (rho_ghost * a_ghost * a_ghost) / uni.gamma) * gammaMinus1Inv + 0.5 * rho_ghost * dot(vel_ghost, vel_ghost);
 
       ghostState = vec4f(rho_ghost, vel_ghost * rho_ghost, rhoE_ghost);
@@ -114,8 +150,9 @@ fn main(
       let ambientRhoE = uni.inPressure * gammaMinus1Inv + 0.5 * rho_int * u_int2;
       ghostState = vec4f(interiorState.xyz, ambientRhoE);
     }
-    if ((cell.flags & 16u) != 0u) {
-      ghostState = 2.0 * ghostState - interiorState; // for 2nd order extrapolation in muscl
+    // for 2nd order extrapolation in muscl, skipped if the difference is too large for the extrapolated density and energy to stay positive
+    if ((cell.flags & 16u) != 0u && all(ghostState.xw > 0.6 * interiorState.xw)) {
+      ghostState = 2.0 * ghostState - interiorState;
     }
   }
   state[cell.ghost] = ghostState;
@@ -335,17 +372,17 @@ const SLAU2FluxShaderCode = SLAUFluxCode(2);
 // Qn+1 = 1/3 * Qn + 2/3 * (Q2 + dt * L(Q2))
 // cells don't depend on each other here, so stateK and state can be overwritten in place
 const rk3Stages = [
-  "stateK[index] = Qn + dt * residual;",
-  "stateK[index] = 0.75 * Qn + 0.25 * (Qk + dt * residual);",
-  "state[index] = 1.0 / 3.0 * Qn + 2.0 / 3.0 * (Qk + dt * residual);",
+  { source: "Qn", update: "stateK[index] = Qn + dt * residual;" },
+  { source: "Qk", update: "stateK[index] = 0.75 * Qn + 0.25 * (Qk + dt * residual);" },
+  { source: "Qk", update: "state[index] = 1.0 / 3.0 * Qn + 2.0 / 3.0 * (Qk + dt * residual);" },
 ];
-const integrationShaderCode = (updateCode) => /* wgsl */`
+const integrationShaderCode = ({ source, update }) => /* wgsl */`
 ${uni.uniformStruct}
 ${cellIndexCode}
 
 @group(0) @binding(0) var<uniform> uni: Uniforms;
 @group(0) @binding(1) var<uniform> maxWaveSpeed: u32;
-@group(0) @binding(2) var gridArea: texture_2d<f32>; // r32float
+@group(0) @binding(2) var gridArea: texture_2d<f32>; // rg32float
 @group(0) @binding(3) var<storage, read> fluxX: array<vec4f>;
 @group(0) @binding(4) var<storage, read> fluxY: array<vec4f>;
 @group(0) @binding(5) var<storage, read_write> state: array<vec4f>;  // Qn
@@ -360,15 +397,21 @@ fn main(
 ) {
   if (any(gid.xy >= vec2u(uni.simDomain))) { return; } // only update interior cells
   let dt = min(uni.maxdt, uni.cflFactor / bitcast<f32>(maxWaveSpeed));
-  let area = textureLoad(gridArea, gid.xy, 0).x;
+  let area = textureLoad(gridArea, gid.xy, 0).xy;
   let faceIndex = gid.x + gid.y * STRIDE;
   // fluxes are already multiplied by face length
-  let residual = -(fluxX[faceIndex + 1] - fluxX[faceIndex] + fluxY[faceIndex + STRIDE] - fluxY[faceIndex]) / area;
+  var residual = -(fluxX[faceIndex + 1] - fluxX[faceIndex] + fluxY[faceIndex + STRIDE] - fluxY[faceIndex]) / area.x;
 
   let index = cellIndex(vec2i(gid.xy));
   let Qn = state[index];
   let Qk = stateK[index];
-  ${updateCode}
+  if (area.y > 0.0) {
+    // body of revolution: pressure on the two sides of the slice pushes away from the axis, balances the larger area of the outer faces
+    let Q = ${source};
+    let p = max(1e-7, (Q.w - 0.5 * dot(Q.yz, Q.yz) / Q.x) * (uni.gamma - 1.0));
+    residual.z += p * area.y / area.x;
+  }
+  ${update}
 }
 `;
 
@@ -392,7 +435,7 @@ ${cellIndexCode}
 @group(0) @binding(0) var<uniform> uni: Uniforms;
 @group(0) @binding(1) var<storage, read> state: array<vec4f>;
 @group(0) @binding(2) var faceNormals: texture_2d<f32>; // rgba32float
-@group(0) @binding(3) var gridArea: texture_2d<f32>;    // r32float
+@group(0) @binding(3) var gridArea: texture_2d<f32>;    // rg32float
 @group(0) @binding(4) var<storage, read_write> maxWaveSpeed: atomic<u32>;
 
 const blockSize = 256u;

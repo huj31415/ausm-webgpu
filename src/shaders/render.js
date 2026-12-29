@@ -19,26 +19,32 @@ fn vIdxToGridPosX(vIdx: u32) -> vec2u {
   return vec2u(x, y);
 }
 
+// the first and last vertex of each row are repeated, so that nothing is drawn between the end of a row and the start of the next one
 fn vIdxToTriangleStrip(vIdx: u32) -> vec2u {
-  let vtxPerRow = u32(uni.simDomain.x) * 2 + 2;
+  let vtxPerRow = u32(uni.simDomain.x) * 2 + 4;
   let strip = vIdx / vtxPerRow;
-  let idxInRow = vIdx % vtxPerRow;
+  let idxInRow = clamp(vIdx % vtxPerRow, 1, vtxPerRow - 2) - 1;
   let x = idxInRow / 2;
   let y = strip + (idxInRow % 2);
   return vec2u(x, y);
 }
 
+// zigzag, every other row goes backwards to stay on the grid lines
 fn vIdxToLineStrip(vIdx: u32) -> vec2u {
   let vtxPerRow = u32(uni.simDomain.x) * 2 + 1;
   let strip = vIdx / vtxPerRow;
   let idxInRow = vIdx % vtxPerRow;
   let x = (idxInRow + 1) / 2;
-  let y = strip + u32(step(2.0, f32(idxInRow % 4)));
-  return vec2u(x, y);
+  let isUp = idxInRow % 4 >= 2;
+  if (strip % 2 == 1) { return vec2u(u32(uni.simDomain.x) - x, strip + u32(!isUp)); }
+  return vec2u(x, strip + u32(isUp));
 }
 
 @vertex
-fn vs(@builtin(vertex_index) vIdx: u32) -> VertexOut {
+fn vs(
+  @builtin(vertex_index) vIdx: u32,
+  @builtin(instance_index) iIdx: u32
+) -> VertexOut {
   var gridPos: vec2u;
   switch (u32(uni.gridDisplayMode)) {
     case 0: { gridPos = vIdxToTriangleStrip(vIdx); }
@@ -46,7 +52,8 @@ fn vs(@builtin(vertex_index) vIdx: u32) -> VertexOut {
     case 2: { gridPos = vIdxToGridPosX(vIdx); }
     default: { gridPos = vIdxToGridPosX(vIdx); }
   }
-  let vtx = textureLoad(gridPoints, gridPos, 0).xy;
+  var vtx = textureLoad(gridPoints, gridPos, 0).xy;
+  if (iIdx == 1) { vtx.y = -vtx.y; } // mirror image, if only the upper half is simulated
   let vtxPos = (vtx * uni.zoom + uni.pan) / uni.resRatio;
 
   // visualization texture includes ghost cells, so that it can be interpolated across connected edges
